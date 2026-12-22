@@ -200,7 +200,7 @@ defmodule Endurant.Schedules do
              fn ->
                case claim_due(opts) do
                  [] -> :none
-                 [schedule] -> {schedule, dispatch_one(schedule, opts)}
+                 [schedule] -> dispatch_one(schedule, opts)
                end
              end,
              opts
@@ -358,6 +358,8 @@ defmodule Endurant.Schedules do
     end)
   end
 
+  @spec dispatch_one(schedule(), keyword()) ::
+          {schedule(), :dispatched | :skipped | :failed}
   defp dispatch_one(schedule, opts) do
     case find_open_execution_id(schedule.unique_id, opts) do
       nil ->
@@ -365,24 +367,26 @@ defmodule Endurant.Schedules do
 
       _execution_id ->
         mark_skipped(schedule.id, opts)
-        :skipped
+        {schedule, :skipped}
     end
   end
 
-  @spec dispatch_or_mark(schedule(), keyword()) :: :dispatched | :skipped | :failed
+  @spec dispatch_or_mark(schedule(), keyword()) ::
+          {schedule(), :dispatched | :skipped | :failed}
   defp dispatch_or_mark(schedule, opts) do
     case dispatch_execution(schedule, opts) do
       {:ok, execution_id} ->
-        mark_dispatched(schedule.id, execution_id, opts)
-        :dispatched
+        schedule = mark_dispatched(schedule, execution_id, opts)
+        Telemetry.emit([:execution, :inserted], %{count: 1}, schedule_metadata(opts, schedule))
+        {schedule, :dispatched}
 
       {:error, :unique_conflict} ->
         mark_skipped(schedule.id, opts)
-        :skipped
+        {schedule, :skipped}
 
       {:error, _reason} ->
         mark_failed(schedule.id, opts)
-        :failed
+        {schedule, :failed}
     end
   end
 
@@ -410,7 +414,6 @@ defmodule Endurant.Schedules do
 
       case result do
         {:ok, execution} ->
-          Telemetry.emit([:execution, :inserted], %{count: 1}, schedule_metadata(opts, schedule))
           {:ok, execution.id}
 
         {:error, :unique_conflict} = conflict ->
@@ -455,23 +458,33 @@ defmodule Endurant.Schedules do
     end
   end
 
-  @spec mark_dispatched(binary(), binary(), keyword()) :: :ok
-  defp mark_dispatched(schedule_id, execution_id, opts) do
+  # The execution runs the workflow as it is now, which may differ from when the
+  # schedule was created. Record what was actually started.
+  @spec mark_dispatched(schedule(), binary(), keyword()) :: schedule()
+  defp mark_dispatched(schedule, execution_id, opts) do
     repo = repo!(opts)
     prefix = Keyword.get(opts, :prefix, @default_prefix)
 
     sql = """
-    UPDATE #{prefix}.endurant_scheduled_executions
+    UPDATE #{prefix}.endurant_scheduled_executions s
     SET
       status = 'dispatched'::#{prefix}.endurant_scheduled_execution_status,
-      dispatched_execution_id = $2,
+      dispatched_execution_id = e.id,
+      unique_id = e.unique_id,
+      queue = e.queue,
+      version = e.version,
       updated_at = timezone('UTC', now())
-    WHERE id = $1
-    AND status = 'pending'::#{prefix}.endurant_scheduled_execution_status
+    FROM #{prefix}.endurant_executions e
+    WHERE s.id = $1
+    AND s.status = 'pending'::#{prefix}.endurant_scheduled_execution_status
+    AND e.id = $2
+    RETURNING s.unique_id, s.queue, s.version
     """
 
-    %{num_rows: 1} = query!(repo, sql, [to_db_id(schedule_id), to_db_id(execution_id)])
-    :ok
+    %{rows: [[unique_id, queue, version]]} =
+      query!(repo, sql, [to_db_id(schedule.id), to_db_id(execution_id)])
+
+    %{schedule | unique_id: unique_id, queue: queue, version: version}
   end
 
   @spec mark_skipped(binary(), keyword()) :: :ok

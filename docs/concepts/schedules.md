@@ -33,6 +33,16 @@ Options:
 
 - `:id` explicit schedule id (UUID string). If omitted, Endurant generates one.
 
+## Which Version Runs
+
+A schedule starts the workflow as it is deployed when the schedule is due, not
+as it was when the schedule was created. The input is the one you scheduled, so
+after changing what a workflow expects, keep accepting the old input as long as
+such schedules are pending.
+
+After dispatch, `unique_id`, `queue` and `version` of the row are those of the
+execution that was started.
+
 ## List Scheduled Rows
 
 Use `Endurant.scheduled/0` or `Endurant.scheduled/1`.

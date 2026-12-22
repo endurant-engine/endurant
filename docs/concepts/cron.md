@@ -58,6 +58,10 @@ Returns errors such as:
 - `{:error, :outside_window}` when the next occurrence falls after the end boundary
 - `{:error, :no_next_time}` when the calendar fields have no occurrence
 
+Each fire starts the workflow as it is deployed at that moment, with the input
+stored in the cron. See [Which Version Runs](schedules.md#which-version-runs).
+The `version` of the cron itself is the one it was created or last synced with.
+
 ## List Cron Schedules
 
 Use `Endurant.crons/0` or `Endurant.crons/1`.

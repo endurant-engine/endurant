@@ -79,6 +79,76 @@ defmodule Endurant.Integration.ScheduledTest do
     assert kind in ["fast", :fast]
   end
 
+  test "schedules and crons run the version deployed when they are due", %{
+    engine_name: engine_name,
+    runtime_opts: runtime_opts
+  } do
+    deploy_versioned_workflow("1")
+    module = Endurant.Integration.ScheduledTest.VersionedWorkflow
+    due = DateTime.add(DateTime.utc_now(), 60, :second)
+
+    {:ok, scheduled} = Endurant.schedule(module, %{"id" => "one"}, due, instance: engine_name)
+    {:ok, cron} = Endurant.cron(module, %{"id" => "cron"}, "* * * * *", instance: engine_name)
+    assert %{version: "1"} = Schedules.get(scheduled.id, runtime_opts)
+
+    deploy_versioned_workflow("2")
+    prefix = Keyword.fetch!(runtime_opts, :prefix)
+
+    for {table, column} <- [
+          {"endurant_scheduled_executions", "scheduled_at"},
+          {"endurant_cron_schedules", "next_run_at"}
+        ] do
+      PostgresHelper.Repo.query!(
+        "UPDATE #{prefix}.#{table} SET #{column} = timezone('UTC', now()) - interval '1 second'"
+      )
+    end
+
+    cron_fire = fn ->
+      Enum.find(
+        Endurant.scheduled(cron_schedule_id: cron.id, instance: engine_name),
+        &(&1.status == :dispatched)
+      )
+    end
+
+    assert wait_until(fn ->
+             cron_fire.() != nil and
+               Schedules.get(scheduled.id, runtime_opts).status == :dispatched
+           end)
+
+    for row <- [Schedules.get(scheduled.id, runtime_opts), cron_fire.()] do
+      assert row.version == "2"
+
+      assert {:ok, %{status: :completed, result: %{ran: "2"}}} =
+               PostgresHelper.wait_for_execution!(
+                 row.dispatched_execution_id,
+                 5_000,
+                 runtime_opts
+               )
+    end
+  end
+
+  defp deploy_versioned_workflow(version) do
+    module = Endurant.Integration.ScheduledTest.VersionedWorkflow
+    :code.purge(module)
+    :code.delete(module)
+
+    Code.compile_quoted(
+      quote do
+        defmodule unquote(module) do
+          use Endurant.Workflow, version: unquote(version)
+
+          workflow do
+            queue("orders")
+            unique_id(fn %{"id" => id} -> "versioned:#{id}" end)
+          end
+
+          @impl Endurant.Workflow
+          def run(version, _input), do: %{ran: version}
+        end
+      end
+    )
+  end
+
   test "skip policy marks scheduled row skipped when same unique_id is already open", %{
     engine_name: engine_name,
     runtime_opts: runtime_opts
