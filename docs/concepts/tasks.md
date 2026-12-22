@@ -83,8 +83,64 @@ invoice =
 Supported retry options:
 
 - `max_attempts` (default `3`)
-- `backoff` (`:constant` or `:exponential`)
+- `backoff` (`:constant` or `:exponential`, default `:exponential`)
 - `base_ms` (default `250`)
 - `max_ms` (default `30_000`)
+- `non_retryable` (default `[]`), see below
 
-#
+The time of the next attempt is recorded in history. If the worker restarts
+during the backoff, the retry still waits for the time that is left.
+
+### Errors that should not be retried
+
+Raise `Endurant.NonRetryableError` when another attempt cannot help. The task
+fails at once:
+
+```elixir
+task(input, "charge", fn i ->
+  case MyApp.Payments.charge(i["order_id"]) do
+    {:ok, charge} -> %{"charge_id" => charge.id}
+    {:error, :card_declined} -> raise Endurant.NonRetryableError, "card declined"
+  end
+end)
+```
+
+To do the same for exceptions you do not raise yourself, list their modules:
+
+```elixir
+retry: [max_attempts: 5, non_retryable: [Ecto.NoResultsError, ArgumentError]]
+```
+
+### Rescuing a failed task
+
+A task that has used all its attempts, or failed with a non-retryable error,
+raises its last error in the workflow. If the workflow rescues it, a replay
+raises the same exception again without running the task. Only the module and
+the message are stored, so do not branch on other fields of the exception. A
+`throw` or `exit` from a task comes back as a `RuntimeError` on replay; raise
+an exception if the workflow needs to handle the failure.
+
+## Timeout
+
+A task may run as long as it needs by default. Set `timeout_ms` for work that
+can hang, such as a request to another service:
+
+```elixir
+quote =
+  task(input, "fetch_quote", &MyApp.Quotes.fetch!/1,
+    timeout_ms: 10_000,
+    retry: [max_attempts: 3]
+  )
+```
+
+The limit applies to each attempt, not to all of them together. An attempt that
+takes longer is killed and fails with `Endurant.TaskTimeoutError`, which is
+retried like any other error. `after` blocks in the task do not run, and the
+work may already have had an effect, so make it idempotent.
+
+A task with a timeout runs in its own process. It cannot call `task`, `sleep`,
+`wait_signal` or `child_workflow` itself; set the timeout on the inner task
+instead.
+
+An unknown option, such as `timeout:`, raises `Endurant.TaskOptionError` and
+moves the execution to `workflow_error`.

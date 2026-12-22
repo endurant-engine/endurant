@@ -46,3 +46,12 @@ Notes:
 - Returned stream items are `{task_key, result}` tuples.
 - Order can vary between runs; do not depend on stream order.
 - Task keys must be unique within the stream.
+
+## Timeouts and retries
+
+`task_async/4` and `task_async_stream/4` accept the same `timeout_ms` and
+`retry` options as `task/4`; for a stream they apply to each item. See
+[Tasks](tasks.md).
+
+While an async task waits for its next attempt, the execution keeps its queue
+slot. A `task/4` gives the slot back during the backoff.

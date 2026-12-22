@@ -7,6 +7,7 @@ defmodule Endurant.Workflow.Tasks do
   alias Endurant.Workflow
   alias Endurant.Workflow.AsyncHandle
   alias Endurant.Workflow.Replay
+  alias Endurant.Workflow.TaskOptions
 
   @async_handles_key :endurant_workflow_async_handles
   @async_outcomes_key :endurant_workflow_async_outcomes
@@ -58,11 +59,17 @@ defmodule Endurant.Workflow.Tasks do
 
   ## Options
 
+    * `:timeout_ms` - how long one attempt may run (default `:infinity`). An
+      attempt that takes longer is killed and fails with
+      `Endurant.TaskTimeoutError`. With a timeout the task runs in its own
+      process and cannot call other tasks, sleeps, signals or child workflows.
     * `:retry` - keyword options:
       * `:max_attempts` (default `3`)
       * `:backoff` (`:constant` or `:exponential`, default `:exponential`)
       * `:base_ms` (default `250`)
       * `:max_ms` (default `30_000`)
+      * `:non_retryable` - exception modules that fail the task at once
+        (default `[]`; `Endurant.NonRetryableError` always does)
 
   ## Example
 
@@ -71,6 +78,7 @@ defmodule Endurant.Workflow.Tasks do
   @spec task(term(), String.t(), (term() -> term())) :: term()
   @spec task(term(), String.t(), (term() -> term()), keyword()) :: term()
   def task(input, name, fun, opts \\ []) when is_function(fun, 1) and is_list(opts) do
+    :ok = TaskOptions.validate!(opts)
     task_key = normalize_task_name!(name)
     step_fields = Replay.next_step!("task", task_key, input: input)
     do_task(name, fn -> fun.(input) end, Keyword.put(opts, @step_opt, step_fields))
@@ -80,18 +88,26 @@ defmodule Endurant.Workflow.Tasks do
   defp do_task(name, fun, opts) when is_function(fun, 0) and is_list(opts) do
     runtime = Workflow.runtime!()
     task_key = normalize_task_name!(name)
-    task_failures = runtime.task_failures || %{}
-    attempts = Map.get(task_failures, task_key, 0)
-    max_attempts = max_attempts(opts)
+    attempts = task_attempts(runtime, task_key)
+    max_attempts = TaskOptions.max_attempts(opts)
 
-    case Map.fetch(runtime.task_results, task_key) do
+    case recorded_outcome(runtime, task_key) do
       {:ok, result} ->
         result
 
-      :error ->
+      {:failed, error} ->
+        raise_task_failure(error)
+
+      :none ->
         if attempts >= max_attempts do
           raise RuntimeError,
                 "task #{inspect(task_key)} exceeded max attempts (#{attempts}/#{max_attempts})"
+        end
+
+        # After a restart, wait for what is left of the backoff.
+        case remaining_backoff_ms(runtime, task_key, attempts, opts) do
+          0 -> :ok
+          delay -> Workflow.retry_sleep(retry_wait_key(task_key, attempts), delay)
         end
 
         task_run_id = new_task_run_id()
@@ -114,7 +130,7 @@ defmodule Endurant.Workflow.Tasks do
           # so the first run and every replay take the same branches.
           result =
             Serialization.json_roundtrip!(
-              run_body(step_fields, fun),
+              run_body(step_fields, task_key, fun, opts),
               "result of task #{inspect(task_key)}"
             )
 
@@ -141,58 +157,22 @@ defmodule Endurant.Workflow.Tasks do
 
           result
         rescue
-          error in [Endurant.DuplicateStepError, Endurant.NondeterminismError] ->
+          error in [
+            Endurant.DuplicateStepError,
+            Endurant.NondeterminismError,
+            Endurant.TaskOptionError
+          ] ->
             # A nested step is wrong in the workflow code. The task itself did
             # not fail, so this must not use up its attempts.
             reraise error, __STACKTRACE__
 
-          error in Endurant.SerializationError ->
-            # Not retried: the task body would return the same kind of value.
-            :ok =
-              append_task_event(runtime, :task_failed, %{
-                task: task_key,
-                task_run_id: task_run_id,
-                error: format_error(error)
-              })
-
-            emit_task(
-              runtime,
-              :failed,
-              %{count: 1, duration_ms: Telemetry.duration_ms(started_at), attempt: attempts + 1},
-              %{error_kind: Telemetry.error_kind(format_error(error))}
-            )
-
-            reraise error, __STACKTRACE__
-
           error ->
-            :ok =
-              append_task_event(runtime, :task_failed, %{
-                task: task_key,
-                task_run_id: task_run_id,
-                error: format_error(error)
-              })
-
-            current_runtime = Workflow.runtime!()
-            current_failures = current_runtime.task_failures || %{}
-            attempt = Map.get(current_failures, task_key, 0) + 1
-
-            Workflow.put_runtime(%{
-              current_runtime
-              | task_failures: Map.put(current_failures, task_key, attempt)
-            })
-
-            emit_task(
-              runtime,
-              :failed,
-              %{
-                count: 1,
-                duration_ms: Telemetry.duration_ms(started_at),
-                attempt: attempt
-              },
-              %{error_kind: Telemetry.error_kind(format_error(error))}
+            handle_failure(
+              {name, task_key, task_run_id, started_at, fun, opts},
+              :error,
+              error,
+              __STACKTRACE__
             )
-
-            retry_or_reraise(name, task_key, attempt, opts, error, __STACKTRACE__, fun)
         catch
           :throw, {:endurant_halt, :waiting_persisted} = signal ->
             throw(signal)
@@ -207,35 +187,58 @@ defmodule Endurant.Workflow.Tasks do
             throw(signal)
 
           kind, reason ->
-            :ok =
-              append_task_event(runtime, :task_failed, %{
-                task: task_key,
-                task_run_id: task_run_id,
-                error: %{kind: kind, reason: inspect(reason)}
-              })
-
-            current_runtime = Workflow.runtime!()
-            current_failures = current_runtime.task_failures || %{}
-            attempt = Map.get(current_failures, task_key, 0) + 1
-
-            Workflow.put_runtime(%{
-              current_runtime
-              | task_failures: Map.put(current_failures, task_key, attempt)
-            })
-
-            emit_task(
-              runtime,
-              :failed,
-              %{
-                count: 1,
-                duration_ms: Telemetry.duration_ms(started_at),
-                attempt: attempt
-              },
-              %{error_kind: Telemetry.error_kind(%{kind: kind, reason: inspect(reason)})}
+            handle_failure(
+              {name, task_key, task_run_id, started_at, fun, opts},
+              kind,
+              reason,
+              __STACKTRACE__
             )
-
-            retry_or_rethrow(name, task_key, attempt, opts, kind, reason, __STACKTRACE__, fun)
         end
+    end
+  end
+
+  # Records the failed attempt, then retries after the backoff or raises.
+  @spec handle_failure(tuple(), atom(), term(), list()) :: term() | no_return()
+  defp handle_failure(attempt_context, kind, reason, stacktrace) do
+    {name, task_key, task_run_id, started_at, fun, opts} = attempt_context
+    runtime = Workflow.runtime!()
+    attempt = task_attempts(runtime, task_key) + 1
+    error = failure_payload(kind, reason)
+    {next, failure_fields} = plan_failure(attempt, opts, kind, reason)
+
+    :ok =
+      append_task_event(
+        runtime,
+        :task_failed,
+        task_event_payload(task_key, task_run_id, Map.put(failure_fields, :error, error))
+      )
+
+    runtime = %{
+      runtime
+      | task_failures: Map.put(runtime.task_failures || %{}, task_key, attempt)
+    }
+
+    Workflow.put_runtime(
+      if next == :final,
+        do: put_final(runtime, task_key, with_exception(error, reason)),
+        else: runtime
+    )
+
+    emit_task(
+      runtime,
+      :failed,
+      %{count: 1, duration_ms: Telemetry.duration_ms(started_at), attempt: attempt},
+      %{error_kind: Telemetry.error_kind(error)}
+    )
+
+    case next do
+      :final ->
+        :erlang.raise(kind, reason, stacktrace)
+
+      {:retry, delay} ->
+        emit_task(runtime, :retry, %{count: 1, delay_ms: delay, attempt: attempt})
+        Workflow.retry_sleep(retry_wait_key(task_key, attempt), delay)
+        do_task(name, fun, opts)
     end
   end
 
@@ -256,55 +259,58 @@ defmodule Endurant.Workflow.Tasks do
     end
   end
 
-  @spec retry_or_reraise(
-          term(),
-          String.t(),
-          pos_integer(),
-          keyword(),
-          Exception.t(),
-          list(),
-          (-> term())
-        ) ::
-          no_return() | term()
-  defp retry_or_reraise(name, task_key, attempt, opts, error, stacktrace, fun) do
-    if retry?(attempt, opts, error) do
-      retry_delay = retry_delay_ms(attempt, opts)
-      retry_wait_key = "#{task_key}:#{attempt}"
-      emit_task(Workflow.runtime!(), :retry, %{count: 1, delay_ms: retry_delay, attempt: attempt})
-      Workflow.retry_sleep(retry_wait_key, retry_delay)
-      do_task(name, fun, opts)
+  # What happens after a failed attempt, and the fields that record it in
+  # `task_failed`, so a replay waits as long or raises the same error.
+  @spec plan_failure(pos_integer(), keyword(), atom(), term()) ::
+          {:final | {:retry, pos_integer()}, map()}
+  defp plan_failure(attempt, opts, kind, reason) do
+    if TaskOptions.retry?(attempt, opts, kind, reason) do
+      delay = TaskOptions.retry_delay_ms(attempt, opts)
+      retry_at = DateTime.add(DateTime.utc_now(), delay, :millisecond)
+      {{:retry, delay}, %{retry_at: DateTime.to_iso8601(retry_at)}}
     else
-      reraise(error, stacktrace)
+      {:final, %{final: true}}
     end
   end
 
-  @spec retry_or_rethrow(
-          term(),
-          String.t(),
-          pos_integer(),
-          keyword(),
-          atom(),
-          term(),
-          list(),
-          (-> term())
-        ) ::
-          no_return() | term()
-  defp retry_or_rethrow(name, task_key, attempt, opts, kind, reason, stacktrace, fun) do
-    if retry?(attempt, opts, reason) do
-      retry_delay = retry_delay_ms(attempt, opts)
-      retry_wait_key = "#{task_key}:#{attempt}"
-      emit_task(Workflow.runtime!(), :retry, %{count: 1, delay_ms: retry_delay, attempt: attempt})
-      Workflow.retry_sleep(retry_wait_key, retry_delay)
-      do_task(name, fun, opts)
+  # Never longer than the configured backoff, so a clock that differs between
+  # nodes cannot delay a retry indefinitely.
+  @spec remaining_backoff_ms(map(), String.t(), non_neg_integer(), keyword()) ::
+          non_neg_integer()
+  defp remaining_backoff_ms(runtime, task_key, attempts, opts) do
+    with retry_at when is_binary(retry_at) <-
+           runtime |> Map.get(:task_retry_at, %{}) |> Map.get(task_key),
+         {:ok, retry_at, _offset} <- DateTime.from_iso8601(retry_at) do
+      retry_at
+      |> DateTime.diff(DateTime.utc_now(), :millisecond)
+      |> max(0)
+      |> min(TaskOptions.retry_delay_ms(attempts, opts))
     else
-      :erlang.raise(kind, reason, stacktrace)
+      _ -> 0
     end
   end
 
-  @spec retry?(pos_integer(), keyword(), term()) :: boolean()
-  defp retry?(attempt, opts, _error_or_reason) do
-    max_attempts = max_attempts(opts)
-    attempt < max_attempts
+  @spec retry_wait_key(String.t(), pos_integer()) :: String.t()
+  defp retry_wait_key(task_key, attempt), do: "#{task_key}:#{attempt}"
+
+  @spec task_attempts(map(), String.t()) :: non_neg_integer()
+  defp task_attempts(runtime, task_key), do: Map.get(runtime.task_failures || %{}, task_key, 0)
+
+  @spec recorded_outcome(map(), String.t()) :: {:ok, term()} | {:failed, map()} | :none
+  defp recorded_outcome(runtime, task_key) do
+    with :error <- Map.fetch(runtime.task_results, task_key),
+         :error <- runtime |> Map.get(:task_final_errors, %{}) |> Map.fetch(task_key) do
+      :none
+    else
+      {:ok, value} ->
+        if Map.has_key?(runtime.task_results, task_key), do: {:ok, value}, else: {:failed, value}
+    end
+  end
+
+  @spec put_final(map(), String.t(), map()) :: map()
+  defp put_final(runtime, task_key, error) do
+    finals = Map.get(runtime, :task_final_errors, %{})
+    Map.put(runtime, :task_final_errors, Map.put(finals, task_key, error))
   end
 
   # Async
@@ -316,7 +322,7 @@ defmodule Endurant.Workflow.Tasks do
 
   ## Options
 
-    * `:retry` - same retry options as `task/4`
+    * `:timeout_ms` and `:retry` - as in `task/4`
 
   ## Example
 
@@ -338,6 +344,7 @@ defmodule Endurant.Workflow.Tasks do
   @spec task_async(term(), String.t(), (term() -> term())) :: Workflow.async_handle()
   @spec task_async(term(), String.t(), (term() -> term()), keyword()) :: Workflow.async_handle()
   def task_async(input, name, fun, opts \\ []) when is_function(fun, 1) and is_list(opts) do
+    :ok = TaskOptions.validate!(opts)
     task_key = normalize_task_name!(name)
     step_fields = Replay.next_step!("task", task_key, input: input)
     start_async(input, name, fun, Keyword.put(opts, @step_opt, step_fields))
@@ -351,8 +358,12 @@ defmodule Endurant.Workflow.Tasks do
     task_key = normalize_task_name!(name)
     handles = async_handles()
 
-    case Map.fetch(runtime.task_results, task_key) do
-      {:ok, _result} ->
+    case recorded_outcome(runtime, task_key) do
+      {outcome, value} ->
+        if outcome == :failed do
+          put_async_outcomes(Map.put(async_outcomes(), task_key, {:failed, value}))
+        end
+
         %AsyncHandle{
           name: name,
           task_key: task_key,
@@ -362,18 +373,22 @@ defmodule Endurant.Workflow.Tasks do
           task: nil
         }
 
-      :error ->
+      :none ->
         case Map.get(handles, task_key) do
           %AsyncHandle{} = handle ->
             handle
 
           nil ->
             parent = self()
-            initial_attempts = Map.get(runtime.task_failures || %{}, task_key, 0)
+            initial_attempts = task_attempts(runtime, task_key)
+            backoff_ms = remaining_backoff_ms(runtime, task_key, initial_attempts, opts)
             telemetry_metadata = task_telemetry_metadata(runtime)
 
             task =
               Task.async(fn ->
+                # After a restart, wait for what is left of the backoff.
+                Process.sleep(backoff_ms)
+
                 run_async_task(
                   parent,
                   runtime.execution_id,
@@ -474,12 +489,12 @@ defmodule Endurant.Workflow.Tasks do
     Process.get(@async_handles_key, %{})
   end
 
-  @spec async_outcomes() :: %{String.t() => {:ok, term()} | {:error, map()}}
+  @spec async_outcomes() :: %{String.t() => {:ok | :failed | :error | :control, term()}}
   defp async_outcomes do
     Process.get(@async_outcomes_key, %{})
   end
 
-  @spec put_async_outcomes(%{String.t() => {:ok, term()} | {:error, map()}}) :: :ok
+  @spec put_async_outcomes(%{String.t() => {:ok | :failed | :error | :control, term()}}) :: :ok
   defp put_async_outcomes(outcomes) when is_map(outcomes) do
     Process.put(@async_outcomes_key, outcomes)
     :ok
@@ -620,6 +635,12 @@ defmodule Endurant.Workflow.Tasks do
     :ok
   end
 
+  defp handle_async_message({:endurant_async_done, task_key, {:failed, error}}) do
+    Workflow.put_runtime(put_final(Workflow.runtime!(), task_key, error))
+    put_async_outcomes(Map.put(async_outcomes(), task_key, {:failed, error}))
+    :ok
+  end
+
   defp handle_async_message({:endurant_async_done, task_key, {:error, reason}}) do
     put_async_outcomes(Map.put(async_outcomes(), task_key, {:error, reason}))
     :ok
@@ -655,6 +676,10 @@ defmodule Endurant.Workflow.Tasks do
             cleanup_handle(task_key)
             throw(signal)
 
+          {:failed, error} ->
+            cleanup_handle(task_key)
+            raise_task_failure(error)
+
           {:error, reason} ->
             cleanup_handle(task_key)
             raise_async_reason(reason)
@@ -665,12 +690,45 @@ defmodule Endurant.Workflow.Tasks do
     end
   end
 
-  @spec raise_async_reason(map()) :: no_return()
-  defp raise_async_reason(%{kind: :exception, module: module, message: message})
-       when is_atom(module) and is_binary(message) do
-    raise module, message: message
+  # Raises the final failure of a task again. Within the same run that is the
+  # original exception. On replay it is rebuilt with the same module, so the
+  # same `rescue` clause matches, but only its message was stored.
+  @spec raise_task_failure(map()) :: no_return()
+  defp raise_task_failure(%{exception: exception}), do: raise(exception)
+
+  defp raise_task_failure(error) do
+    module = error_field(error, :module)
+
+    if is_binary(module) do
+      raise rebuild_exception(module, error_field(error, :message))
+    else
+      raise RuntimeError,
+            "task failed (#{error_field(error, :kind)}): #{error_field(error, :reason)}"
+    end
   end
 
+  @spec rebuild_exception(String.t(), String.t()) :: Exception.t()
+  defp rebuild_exception(module_name, message) do
+    module = Module.safe_concat([module_name])
+    true = Code.ensure_loaded?(module) and function_exported?(module, :__struct__, 0)
+    struct(module, message: message)
+  rescue
+    # The module no longer exists.
+    _ in [ArgumentError, MatchError] -> RuntimeError.exception("#{module_name}: #{message}")
+  end
+
+  # The recorded error plus, for use within this run, the exception itself.
+  @spec with_exception(map(), term()) :: map()
+  defp with_exception(error, exception) when is_exception(exception),
+    do: Map.put(error, :exception, exception)
+
+  defp with_exception(error, _reason), do: error
+
+  # Errors read from history have string keys.
+  @spec error_field(map(), atom()) :: term()
+  defp error_field(error, key), do: Map.get(error, key) || Map.get(error, Atom.to_string(key))
+
+  @spec raise_async_reason(map()) :: no_return()
   defp raise_async_reason(%{kind: kind, reason: reason}) do
     raise RuntimeError, "async task failed (#{inspect(kind)}): #{inspect(reason)}"
   end
@@ -703,7 +761,7 @@ defmodule Endurant.Workflow.Tasks do
          runtime_opts,
          telemetry_metadata
        ) do
-    max = max_attempts(task_opts)
+    max = TaskOptions.max_attempts(task_opts)
 
     if attempts >= max do
       send(owner, {:endurant_async_done, task_key, {:error, %{kind: :retry_exhausted}}})
@@ -770,7 +828,10 @@ defmodule Endurant.Workflow.Tasks do
 
         try do
           result =
-            Serialization.json_roundtrip!(fun.(input), "result of task #{inspect(task_key)}")
+            Serialization.json_roundtrip!(
+              run_with_timeout(task_key, fn -> fun.(input) end, task_opts),
+              "result of task #{inspect(task_key)}"
+            )
 
           case Events.append_if_running_owned(
                  execution_id,
@@ -793,27 +854,6 @@ defmodule Endurant.Workflow.Tasks do
               :ok
           end
         rescue
-          error in Endurant.SerializationError ->
-            # Not retried: the task body would return the same kind of value.
-            _ =
-              Events.append_if_running_owned(
-                execution_id,
-                worker_id,
-                :task_failed,
-                task_event_payload(task_key, task_run_id, %{error: format_error(error)}),
-                runtime_opts
-              )
-
-            send(owner, {:endurant_async_attempt_failed, task_key})
-
-            send(
-              owner,
-              {:endurant_async_done, task_key,
-               {:error, async_failure_reason({:exception, error})}}
-            )
-
-            :ok
-
           error ->
             handle_async_failure(
               owner,
@@ -826,7 +866,7 @@ defmodule Endurant.Workflow.Tasks do
               attempts,
               runtime_opts,
               telemetry_metadata,
-              {:exception, error},
+              {:error, error},
               task_run_id,
               started_at
             )
@@ -859,7 +899,7 @@ defmodule Endurant.Workflow.Tasks do
               attempts,
               runtime_opts,
               telemetry_metadata,
-              {:throw, kind, reason},
+              {kind, reason},
               task_run_id,
               started_at
             )
@@ -878,7 +918,7 @@ defmodule Endurant.Workflow.Tasks do
           non_neg_integer(),
           keyword(),
           map(),
-          {:exception, Exception.t()} | {:throw, atom(), term()},
+          {atom(), term()},
           String.t(),
           integer()
         ) :: :ok
@@ -893,20 +933,16 @@ defmodule Endurant.Workflow.Tasks do
          attempts,
          runtime_opts,
          telemetry_metadata,
-         failure,
+         {kind, reason},
          task_run_id,
          started_at
        ) do
-    payload =
-      case failure do
-        {:exception, error} ->
-          task_event_payload(task_key, task_run_id, %{error: format_error(error)})
+    next_attempt = attempts + 1
+    error = failure_payload(kind, reason)
+    {next, failure_fields} = plan_failure(next_attempt, task_opts, kind, reason)
 
-        {:throw, kind, reason} ->
-          task_event_payload(task_key, task_run_id, %{
-            error: %{kind: kind, reason: inspect(reason)}
-          })
-      end
+    payload =
+      task_event_payload(task_key, task_run_id, Map.put(failure_fields, :error, error))
 
     case Events.append_if_running_owned(
            execution_id,
@@ -921,7 +957,6 @@ defmodule Endurant.Workflow.Tasks do
 
       :ok ->
         send(owner, {:endurant_async_attempt_failed, task_key})
-        next_attempt = attempts + 1
 
         emit_task(
           telemetry_metadata,
@@ -931,47 +966,46 @@ defmodule Endurant.Workflow.Tasks do
             duration_ms: Telemetry.duration_ms(started_at),
             attempt: next_attempt
           },
-          %{error_kind: async_error_kind(failure)}
+          %{error_kind: Telemetry.error_kind(error)}
         )
 
-        if retry?(next_attempt, task_opts, failure) do
-          retry_delay = retry_delay_ms(next_attempt, task_opts)
+        case next do
+          :final ->
+            send(
+              owner,
+              {:endurant_async_done, task_key, {:failed, with_exception(error, reason)}}
+            )
 
-          emit_task(telemetry_metadata, :retry, %{
-            count: 1,
-            delay_ms: retry_delay,
-            attempt: next_attempt
-          })
+            :ok
 
-          Process.sleep(retry_delay)
+          {:retry, delay} ->
+            emit_task(telemetry_metadata, :retry, %{
+              count: 1,
+              delay_ms: delay,
+              attempt: next_attempt
+            })
 
-          run_async_task(
-            owner,
-            execution_id,
-            worker_id,
-            task_key,
-            input,
-            fun,
-            task_opts,
-            next_attempt,
-            runtime_opts,
-            telemetry_metadata
-          )
-        else
-          send(owner, {:endurant_async_done, task_key, {:error, async_failure_reason(failure)}})
-          :ok
+            Process.sleep(delay)
+
+            run_async_task(
+              owner,
+              execution_id,
+              worker_id,
+              task_key,
+              input,
+              fun,
+              task_opts,
+              next_attempt,
+              runtime_opts,
+              telemetry_metadata
+            )
         end
     end
   end
 
-  @spec async_failure_reason({:exception, Exception.t()} | {:throw, atom(), term()}) :: map()
-  defp async_failure_reason({:exception, error}) do
-    %{kind: :exception, module: error.__struct__, message: Exception.message(error)}
-  end
-
-  defp async_failure_reason({:throw, kind, reason}) do
-    %{kind: kind, reason: inspect(reason)}
-  end
+  @spec failure_payload(atom(), term()) :: map()
+  defp failure_payload(:error, %_{} = error), do: format_error(error)
+  defp failure_payload(kind, reason), do: %{kind: kind, reason: inspect(reason)}
 
   @spec task_event_payload(String.t(), String.t(), map()) :: map()
   defp task_event_payload(task_key, task_run_id, extra \\ %{}) do
@@ -991,6 +1025,7 @@ defmodule Endurant.Workflow.Tasks do
   ## Options
 
     * `:max_concurrency` - how many tasks may run at once (default: scheduler count)
+    * `:timeout_ms` and `:retry` - as in `task/4`, for each item
 
   ## Warning
 
@@ -1010,6 +1045,8 @@ defmodule Endurant.Workflow.Tasks do
           Enumerable.t()
   def task_async_stream(items, key_fun, fun, opts \\ [])
       when is_function(key_fun, 1) and is_function(fun, 1) and is_list(opts) do
+    :ok = TaskOptions.validate!(opts, [:max_concurrency])
+
     max_concurrency =
       positive_integer(Keyword.get(opts, :max_concurrency, System.schedulers_online()))
 
@@ -1153,83 +1190,76 @@ defmodule Endurant.Workflow.Tasks do
   # Shared helpers
 
   # Steps the task body takes are numbered below the task's own step.
-  @spec run_body(map(), (-> term())) :: term()
-  defp run_body(%{step: step_id}, fun), do: Replay.in_scope(step_id, fun)
-  defp run_body(_step_fields, fun), do: fun.()
-
-  @spec max_attempts(keyword()) :: pos_integer()
-  defp max_attempts(opts) do
-    opts
-    |> retry_opts!()
-    |> Keyword.get(:max_attempts, 3)
-    |> positive_integer!(:retry_max_attempts)
+  @spec run_body(map(), String.t(), (-> term()), keyword()) :: term()
+  defp run_body(%{step: step_id}, task_key, fun, opts) do
+    Replay.in_scope(step_id, fn -> run_with_timeout(task_key, fun, opts) end)
   end
 
-  @spec retry_delay_ms(pos_integer(), keyword()) :: pos_integer()
-  defp retry_delay_ms(attempt, opts) do
-    retry_opts = retry_opts!(opts)
-    base = positive_integer!(Keyword.get(retry_opts, :base_ms, 250), :retry_base_ms)
-    max_delay = positive_integer!(Keyword.get(retry_opts, :max_ms, 30_000), :retry_max_ms)
+  defp run_body(_step_fields, task_key, fun, opts), do: run_with_timeout(task_key, fun, opts)
 
-    backoff =
-      case Keyword.get(retry_opts, :backoff, :exponential) do
-        :constant ->
-          :constant
-
-        :exponential ->
-          :exponential
-
-        other ->
-          raise ArgumentError,
-                ":retry[:backoff] must be :constant or :exponential, got: #{inspect(other)}"
-      end
-
-    delay =
-      case backoff do
-        :exponential ->
-          base * trunc(:math.pow(2, max(attempt - 1, 0)))
-
-        _ ->
-          base
-      end
-
-    min(delay, max_delay)
-  end
-
-  @spec retry_opts!(keyword()) :: keyword()
-  defp retry_opts!(opts) do
-    case Keyword.get(opts, :retry, []) do
-      retry_opts when is_list(retry_opts) ->
-        if Keyword.keyword?(retry_opts) do
-          retry_opts
-        else
-          raise ArgumentError, ":retry must be a keyword list, got: #{inspect(retry_opts)}"
-        end
-
-      other ->
-        raise ArgumentError, ":retry must be a keyword list, got: #{inspect(other)}"
+  # A running function can only be stopped by killing its process, so a task
+  # with a timeout gets a process of its own.
+  @spec run_with_timeout(String.t(), (-> term()), keyword()) :: term()
+  defp run_with_timeout(task_key, fun, opts) do
+    case TaskOptions.timeout_ms(opts) do
+      :infinity -> fun.()
+      timeout_ms -> run_in_process(task_key, fun, timeout_ms)
     end
+  end
+
+  defp run_in_process(task_key, fun, timeout_ms) do
+    owner = self()
+
+    task =
+      Task.async(fn ->
+        kill_with_owner(owner)
+
+        try do
+          {:ok, fun.()}
+        catch
+          kind, reason -> {kind, reason, __STACKTRACE__}
+        end
+      end)
+
+    # A killed body must fail the attempt, not take the executor down.
+    Process.unlink(task.pid)
+
+    case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, result}} ->
+        result
+
+      {:ok, {kind, reason, stacktrace}} ->
+        :erlang.raise(kind, reason, stacktrace)
+
+      {:exit, reason} ->
+        exit(reason)
+
+      nil ->
+        raise Endurant.TaskTimeoutError,
+          message: "task #{inspect(task_key)} did not finish within #{timeout_ms} ms"
+    end
+  end
+
+  # The body is not linked to its owner, so without this it would keep running
+  # after the owner is killed.
+  @spec kill_with_owner(pid()) :: pid()
+  defp kill_with_owner(owner) do
+    body = self()
+
+    spawn(fn ->
+      owner_ref = Process.monitor(owner)
+      body_ref = Process.monitor(body)
+
+      receive do
+        {:DOWN, ^owner_ref, :process, _pid, _reason} -> Process.exit(body, :kill)
+        {:DOWN, ^body_ref, :process, _pid, _reason} -> :ok
+      end
+    end)
   end
 
   @spec positive_integer(term()) :: pos_integer()
   defp positive_integer(value) when is_integer(value) and value > 0, do: value
   defp positive_integer(_value), do: 1
-
-  @spec positive_integer!(term(), atom()) :: pos_integer()
-  defp positive_integer!(value, _field) when is_integer(value) and value > 0, do: value
-
-  defp positive_integer!(value, :retry_max_attempts) do
-    raise ArgumentError,
-          ":retry[:max_attempts] must be a positive integer, got: #{inspect(value)}"
-  end
-
-  defp positive_integer!(value, :retry_base_ms) do
-    raise ArgumentError, ":retry[:base_ms] must be a positive integer, got: #{inspect(value)}"
-  end
-
-  defp positive_integer!(value, :retry_max_ms) do
-    raise ArgumentError, ":retry[:max_ms] must be a positive integer, got: #{inspect(value)}"
-  end
 
   @spec format_error(Exception.t()) :: map()
   defp format_error(error) do
@@ -1255,12 +1285,6 @@ defmodule Endurant.Workflow.Tasks do
       version: Map.get(runtime, :version)
     }
   end
-
-  @spec async_error_kind({:exception, Exception.t()} | {:throw, atom(), term()}) :: String.t()
-  defp async_error_kind({:exception, error}), do: Telemetry.error_kind(format_error(error))
-
-  defp async_error_kind({:throw, kind, reason}),
-    do: Telemetry.error_kind(%{kind: kind, reason: inspect(reason)})
 
   @spec normalize_task_name!(term()) :: String.t()
   defp normalize_task_name!(name) when is_binary(name), do: name

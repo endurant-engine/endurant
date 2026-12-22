@@ -616,7 +616,8 @@ defmodule Endurant.Workflow do
     case Process.get(@runtime_key) do
       nil ->
         raise ArgumentError,
-              "workflow runtime missing; tasks/signals can only run inside Endurant.Executor"
+              "workflow runtime missing; tasks, sleeps, signals and child workflows can only be " <>
+                "called from run/2 or from a task that is not async and has no :timeout_ms"
 
       runtime ->
         runtime

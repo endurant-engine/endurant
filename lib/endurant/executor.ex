@@ -137,6 +137,7 @@ defmodule Endurant.Executor do
   defp run_workflow(workflow_module, execution, history, worker_id, opts) do
     task_results = task_results_from_history(history)
     task_sources = task_sources_from_history(history)
+    {task_retry_at, task_final_errors} = task_failure_plans_from_history(history)
     {signal_queues, loaded_signal_seq} = signal_state_from_history(history)
     {child_states, loaded_child_seq} = child_state_from_history(history)
 
@@ -155,6 +156,8 @@ defmodule Endurant.Executor do
       task_results: task_results,
       task_sources: task_sources,
       task_failures: task_failures_from_history(history),
+      task_retry_at: task_retry_at,
+      task_final_errors: task_final_errors,
       waits: waits_from_history(history),
       signal_queues: signal_queues,
       loaded_signal_seq: loaded_signal_seq,
@@ -884,6 +887,22 @@ defmodule Endurant.Executor do
     end)
   end
 
+  # When a failed task may run again, and the errors of tasks that may not.
+  @spec task_failure_plans_from_history([Events.event()]) ::
+          {%{optional(String.t()) => String.t()}, %{optional(String.t()) => map()}}
+  defp task_failure_plans_from_history(events) do
+    for %{type: :task_failed, payload: payload} <- events, reduce: {%{}, %{}} do
+      {retry_at, final_errors} ->
+        task = payload_value(payload, "task")
+
+        if payload_value(payload, "final") do
+          {retry_at, Map.put(final_errors, task, payload_value(payload, "error"))}
+        else
+          {Map.put(retry_at, task, payload_value(payload, "retry_at")), final_errors}
+        end
+    end
+  end
+
   @spec payload_value(map(), String.t()) :: term()
   defp payload_value(payload, key) do
     # `false` is a legitimate value (e.g. a child result), so do not use `||`.
@@ -1003,7 +1022,11 @@ defmodule Endurant.Executor do
          {:exception, %module{}, _},
          _opts
        )
-       when module in [Endurant.DuplicateStepError, Endurant.NondeterminismError],
+       when module in [
+              Endurant.DuplicateStepError,
+              Endurant.NondeterminismError,
+              Endurant.TaskOptionError
+            ],
        do: :workflow_error
 
   defp classify_execution_failure(execution_id, reason, opts) do
