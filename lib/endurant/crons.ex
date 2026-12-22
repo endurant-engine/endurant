@@ -38,7 +38,7 @@ defmodule Endurant.Crons do
   @type insert_result ::
           {:ok, cron_schedule()}
           | {:error, :id_conflict | :name_conflict | :invalid_cron_expression | :invalid_timezone}
-          | {:error, :invalid_window | :outside_window | :transient_db}
+          | {:error, :invalid_window | :outside_window | :no_next_time | :transient_db}
 
   @spec sync_from_config([map()], keyword()) :: :ok | {:error, term()}
   def sync_from_config(config_crons, opts \\ [])
@@ -329,7 +329,7 @@ defmodule Endurant.Crons do
           timezone('UTC', now()),
           timezone('UTC', now())
         )
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT DO NOTHING
         RETURNING id
         """
 
@@ -373,11 +373,6 @@ defmodule Endurant.Crons do
               do: {:error, :name_conflict},
               else: {:error, :id_conflict}
         end
-      else
-        {:error, :invalid_cron_expression} -> {:error, :invalid_cron_expression}
-        {:error, :invalid_timezone} -> {:error, :invalid_timezone}
-        {:error, :outside_window} -> {:error, :outside_window}
-        {:error, _reason} -> {:error, :outside_window}
       end
     end
   end
@@ -392,7 +387,6 @@ defmodule Endurant.Crons do
     cron_expr = Map.fetch!(config_cron, :expr)
     input = Map.fetch!(config_cron, :input)
     timezone = Map.fetch!(config_cron, :timezone)
-    start_at = Map.fetch!(config_cron, :start_at)
     end_at = Map.fetch!(config_cron, :end_at)
     status = Map.fetch!(config_cron, :status)
     unique_id = resolve_unique_id(workflow, input)
@@ -400,12 +394,11 @@ defmodule Endurant.Crons do
     workflow_name = inspect(workflow_module)
     version = Map.get(workflow, :version, "1")
 
-    with {:ok, parsed_expr} <- CronExpression.parse(cron_expr),
-         :ok <- validate_timezone(timezone),
-         {:ok, next_run_at} <- first_run_at(parsed_expr, start_at, timezone),
-         :ok <- validate_end_window(next_run_at, end_at) do
+    explicit_start? = Map.get(config_cron, :start_at_explicit?, false)
+
+    with {:ok, start_at, next_run_at} <- config_cursor(config_cron, explicit_start?, opts) do
       sql = """
-      INSERT INTO #{prefix}.endurant_cron_schedules (
+      INSERT INTO #{prefix}.endurant_cron_schedules AS current (
         id,
         name,
         unique_id,
@@ -450,9 +443,9 @@ defmodule Endurant.Crons do
         input = EXCLUDED.input,
         cron_expr = EXCLUDED.cron_expr,
         timezone = EXCLUDED.timezone,
-        start_at = EXCLUDED.start_at,
+        start_at = CASE WHEN #{same_definition_sql()} THEN current.start_at ELSE EXCLUDED.start_at END,
         end_at = EXCLUDED.end_at,
-        next_run_at = EXCLUDED.next_run_at,
+        next_run_at = CASE WHEN #{same_definition_sql()} THEN current.next_run_at ELSE EXCLUDED.next_run_at END,
         overlap_policy = EXCLUDED.overlap_policy,
         status = EXCLUDED.status,
         updated_at = timezone('UTC', now())
@@ -472,13 +465,53 @@ defmodule Endurant.Crons do
           DateTime.to_naive(start_at),
           maybe_to_naive(end_at),
           DateTime.to_naive(next_run_at),
-          Atom.to_string(status)
+          Atom.to_string(status),
+          explicit_start?
         ])
 
       :ok
     else
       {:error, reason} ->
         {:error, {:invalid_config_cron, name, reason}}
+    end
+  end
+
+  defp same_definition_sql do
+    """
+    current.cron_expr = EXCLUDED.cron_expr AND current.timezone = EXCLUDED.timezone
+      AND (NOT $14::boolean OR current.start_at = EXCLUDED.start_at)
+    """
+  end
+
+  defp config_cursor(config, explicit_start?, opts) do
+    prefix = Keyword.get(opts, :prefix, @default_prefix)
+
+    sql = """
+    SELECT start_at, next_run_at FROM #{prefix}.endurant_cron_schedules
+    WHERE name = $1 AND cron_expr = $2 AND timezone = $3
+      AND (NOT $4::boolean OR start_at = $5)
+    FOR UPDATE
+    """
+
+    params = [
+      config.name,
+      config.expr,
+      config.timezone,
+      explicit_start?,
+      DateTime.to_naive(config.start_at)
+    ]
+
+    case query!(repo!(opts), sql, params).rows do
+      [[start_at, next_run_at]] ->
+        {:ok, to_datetime(start_at), to_datetime(next_run_at)}
+
+      [] ->
+        with {:ok, parsed} <- CronExpression.parse(config.expr),
+             :ok <- validate_timezone(config.timezone),
+             {:ok, next_run_at} <- first_run_at(parsed, config.start_at, config.timezone),
+             :ok <- validate_end_window(next_run_at, config.end_at) do
+          {:ok, config.start_at, next_run_at}
+        end
     end
   end
 
@@ -651,29 +684,24 @@ defmodule Endurant.Crons do
     repo = repo!(opts)
     prefix = Keyword.get(opts, :prefix, @default_prefix)
 
-    next_run_at =
+    {next_run_at, status} =
       case next_run(schedule, scheduled_for) do
-        {:ok, next_run_at} ->
-          next_run_at
-
-        {:error, _reason} ->
-          DateTime.add(scheduled_for, 1, :second)
+        {:ok, next_run_at} -> {next_run_at, "active"}
+        {:error, _reason} -> {scheduled_for, "paused"}
       end
 
     sql = """
     UPDATE #{prefix}.endurant_cron_schedules
     SET
       next_run_at = $2,
+      status = $3::#{prefix}.endurant_cron_schedule_status,
       updated_at = timezone('UTC', now())
     WHERE id = $1
     AND status = 'active'::#{prefix}.endurant_cron_schedule_status
     """
 
-    _ =
-      query!(repo, sql, [
-        to_db_id(schedule.id),
-        DateTime.to_naive(next_run_at)
-      ])
+    %{num_rows: 1} =
+      query!(repo, sql, [to_db_id(schedule.id), DateTime.to_naive(next_run_at), status])
 
     :ok
   end

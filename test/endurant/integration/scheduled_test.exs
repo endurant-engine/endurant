@@ -142,6 +142,91 @@ defmodule Endurant.Integration.ScheduledTest do
     end
   end
 
+  test "zoned schedules store their UTC instant", %{engine_name: instance, runtime_opts: opts} do
+    utc = ~U[2100-01-02 12:00:00Z]
+    zoned = %{utc | hour: 14, utc_offset: 7200, time_zone: "Etc/GMT-2", zone_abbr: "+02"}
+
+    assert {:ok, schedule} =
+             Endurant.schedule(FastScheduleWorkflow, %{"id" => "zone"}, zoned, instance: instance)
+
+    assert DateTime.compare(Schedules.get(schedule.id, opts).scheduled_at, utc) == :eq
+  end
+
+  defmodule DisconnectedRepo do
+    def query!(_, _, _), do: raise(DBConnection.ConnectionError, "disconnected")
+  end
+
+  test "cancelling propagates a connection failure" do
+    assert_raise DBConnection.ConnectionError, fn ->
+      Schedules.cancel(Ecto.UUID.generate(), repo: DisconnectedRepo)
+    end
+  end
+
+  test "dispatch skips a due fire while cancellation holds its row lock", %{
+    runtime_opts: opts,
+    engine_name: instance
+  } do
+    sup = Endurant.Supervisor.supervisor_pid(instance)
+    {:scheduler, scheduler, _, _} = List.keyfind(Supervisor.which_children(sup), :scheduler, 0)
+    :sys.suspend(scheduler)
+
+    try do
+      {:ok, schedule} =
+        Schedules.insert(FastScheduleWorkflow, %{"id" => "locked"}, DateTime.utc_now(), opts)
+
+      assert {:ok, :ok} =
+               PostgresHelper.Repo.transaction(fn ->
+                 :ok = Schedules.cancel(schedule.id, opts)
+                 assert 0 == Task.async(fn -> Schedules.dispatch_due(1, opts) end) |> Task.await()
+                 :ok
+               end)
+
+      assert %{status: :cancelled, dispatched_execution_id: nil} =
+               Schedules.get(schedule.id, opts)
+    after
+      :sys.resume(scheduler)
+    end
+  end
+
+  test "a failed schedule status update rolls back the execution", %{runtime_opts: opts} do
+    repo = PostgresHelper.Repo
+    pending = "#{opts[:prefix]}.endurant_scheduled_executions"
+
+    {:ok, schedule} =
+      Schedules.insert(
+        FastScheduleWorkflow,
+        %{"id" => "rollback"},
+        ~U[2100-01-01 00:00:00Z],
+        opts
+      )
+
+    assert_raise MatchError, fn ->
+      repo.transaction(fn ->
+        repo.query!("UPDATE #{pending} SET scheduled_at = now() WHERE id = $1", [
+          Ecto.UUID.dump!(schedule.id)
+        ])
+
+        repo.query!(
+          "CREATE FUNCTION pg_temp.suppress_dispatch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'"
+        )
+
+        repo.query!(
+          "CREATE TRIGGER suppress_dispatch BEFORE UPDATE ON #{pending} FOR EACH ROW EXECUTE FUNCTION pg_temp.suppress_dispatch()"
+        )
+
+        Schedules.dispatch_due(1, opts)
+      end)
+    end
+
+    assert %{status: :pending, dispatched_execution_id: nil} = Schedules.get(schedule.id, opts)
+
+    assert %{rows: [[0]]} =
+             repo.query!(
+               "SELECT count(*) FROM #{opts[:prefix]}.endurant_executions WHERE unique_id = $1",
+               [schedule.unique_id]
+             )
+  end
+
   @spec wait_for_execution_status(
           Endurant.Config.instance_name(),
           binary(),

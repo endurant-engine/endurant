@@ -189,18 +189,34 @@ defmodule Endurant.Schedules do
           _ -> {:error, :not_pending}
         end
     end
-  rescue
-    DBConnection.ConnectionError ->
-      {:error, :not_pending}
   end
 
   @spec dispatch_due(pos_integer(), keyword()) :: non_neg_integer()
   def dispatch_due(limit, opts \\ [])
       when is_integer(limit) and limit > 0 and is_list(opts) do
-    claim_due(limit, opts)
-    |> Enum.reduce(0, fn schedule, count ->
-      dispatch_one(schedule, opts)
-      count + 1
+    Enum.reduce_while(1..limit, 0, fn _, count ->
+      case Endurant.DB.transaction(
+             repo!(opts),
+             fn ->
+               case claim_due(opts) do
+                 [] -> :none
+                 [schedule] -> {schedule, dispatch_one(schedule, opts)}
+               end
+             end,
+             opts
+           ) do
+        {:ok, {schedule, outcome}} ->
+          Telemetry.emit(
+            [:schedule, :dispatch],
+            %{count: 1, lag_ms: lag_ms(schedule.scheduled_at)},
+            schedule_metadata(opts, schedule, %{outcome: outcome})
+          )
+
+          {:cont, count + 1}
+
+        {:ok, :none} ->
+          {:halt, count}
+      end
     end)
   rescue
     DBConnection.ConnectionError ->
@@ -217,7 +233,7 @@ defmodule Endurant.Schedules do
     queue = resolve_queue(workflow)
     workflow_name = inspect(workflow_module)
     version = Map.get(workflow, :version, "1")
-    scheduled_at_naive = DateTime.to_naive(scheduled_at)
+    scheduled_at = DateTime.shift_zone!(scheduled_at, "Etc/UTC")
     cron_schedule_id = maybe_to_db_id(Keyword.get(opts, :cron_schedule_id))
 
     sql = """
@@ -261,7 +277,7 @@ defmodule Endurant.Schedules do
            workflow_name,
            version,
            input,
-           scheduled_at_naive
+           DateTime.to_naive(scheduled_at)
          ]).rows do
       [[id]] ->
         schedule = %{
@@ -286,8 +302,8 @@ defmodule Endurant.Schedules do
     end
   end
 
-  @spec claim_due(pos_integer(), keyword()) :: [schedule()]
-  defp claim_due(limit, opts) do
+  @spec claim_due(keyword()) :: [schedule()]
+  defp claim_due(opts) do
     repo = repo!(opts)
     prefix = Keyword.get(opts, :prefix, @default_prefix)
 
@@ -308,10 +324,11 @@ defmodule Endurant.Schedules do
     WHERE s.status = 'pending'::#{prefix}.endurant_scheduled_execution_status
     AND s.scheduled_at <= timezone('UTC', now())
     ORDER BY s.scheduled_at ASC, s.id ASC
-    LIMIT $1
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED
     """
 
-    query!(repo, sql, [limit]).rows
+    query!(repo, sql, []).rows
     |> Enum.map(fn [
                      id,
                      cron_schedule_id,
@@ -341,36 +358,15 @@ defmodule Endurant.Schedules do
     end)
   end
 
-  @spec dispatch_one(schedule(), keyword()) :: :ok
   defp dispatch_one(schedule, opts) do
-    outcome =
-      case find_open_execution_id(schedule.unique_id, opts) do
-        nil ->
-          dispatch_or_mark(schedule, opts)
+    case find_open_execution_id(schedule.unique_id, opts) do
+      nil ->
+        dispatch_or_mark(schedule, opts)
 
-        _execution_id ->
-          mark_skipped(schedule.id, opts)
-          :skipped
-      end
-
-    Telemetry.emit(
-      [:schedule, :dispatch],
-      %{count: 1, lag_ms: lag_ms(schedule.scheduled_at)},
-      schedule_metadata(opts, schedule, %{outcome: outcome})
-    )
-
-    :ok
-  rescue
-    _error ->
-      mark_failed(schedule.id, opts)
-
-      Telemetry.emit(
-        [:schedule, :dispatch],
-        %{count: 1, lag_ms: lag_ms(schedule.scheduled_at)},
-        schedule_metadata(opts, schedule, %{outcome: :failed})
-      )
-
-      :ok
+      _execution_id ->
+        mark_skipped(schedule.id, opts)
+        :skipped
+    end
   end
 
   @spec dispatch_or_mark(schedule(), keyword()) :: :dispatched | :skipped | :failed
@@ -392,11 +388,43 @@ defmodule Endurant.Schedules do
 
   @spec dispatch_execution(schedule(), keyword()) :: {:ok, binary()} | {:error, term()}
   defp dispatch_execution(schedule, opts) do
-    with {:ok, workflow_module} <- resolve_workflow_module(schedule.workflow),
-         {:ok, execution} <- Endurant.Executions.insert(workflow_module, schedule.input, opts) do
-      {:ok, execution.id}
-    else
-      {:error, reason} -> {:error, reason}
+    with {:ok, workflow_module} <- resolve_workflow_module(schedule.workflow) do
+      # Workflow callbacks can change between scheduling and dispatch. Roll back
+      # partial execution writes before recording a failed fire.
+      repo = repo!(opts)
+      query!(repo, "SAVEPOINT scheduled_execution", [])
+
+      result =
+        try do
+          Endurant.Executions.insert_in_tx(workflow_module, schedule.input, opts)
+        rescue
+          error in [DBConnection.ConnectionError, Postgrex.Error] ->
+            reraise error, __STACKTRACE__
+
+          error ->
+            query!(repo, "ROLLBACK TO SAVEPOINT scheduled_execution", [])
+            {:error, error}
+        end
+
+      query!(repo, "RELEASE SAVEPOINT scheduled_execution", [])
+
+      case result do
+        {:ok, execution} ->
+          Telemetry.emit([:execution, :inserted], %{count: 1}, schedule_metadata(opts, schedule))
+          {:ok, execution.id}
+
+        {:error, :unique_conflict} = conflict ->
+          Telemetry.emit(
+            [:execution, :insert_conflict],
+            %{count: 1},
+            schedule_metadata(opts, schedule)
+          )
+
+          conflict
+
+        error ->
+          error
+      end
     end
   end
 
@@ -442,7 +470,7 @@ defmodule Endurant.Schedules do
     AND status = 'pending'::#{prefix}.endurant_scheduled_execution_status
     """
 
-    _ = query!(repo, sql, [to_db_id(schedule_id), to_db_id(execution_id)])
+    %{num_rows: 1} = query!(repo, sql, [to_db_id(schedule_id), to_db_id(execution_id)])
     :ok
   end
 
@@ -460,7 +488,7 @@ defmodule Endurant.Schedules do
     AND status = 'pending'::#{prefix}.endurant_scheduled_execution_status
     """
 
-    _ = query!(repo, sql, [to_db_id(schedule_id)])
+    %{num_rows: 1} = query!(repo, sql, [to_db_id(schedule_id)])
     :ok
   end
 
@@ -478,7 +506,7 @@ defmodule Endurant.Schedules do
     AND status = 'pending'::#{prefix}.endurant_scheduled_execution_status
     """
 
-    _ = query!(repo, sql, [to_db_id(schedule_id)])
+    %{num_rows: 1} = query!(repo, sql, [to_db_id(schedule_id)])
     :ok
   end
 

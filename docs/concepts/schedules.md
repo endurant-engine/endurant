@@ -4,7 +4,7 @@ One-time schedules are for "run this workflow at X".
 
 ## Create a Schedule
 
-Use `Endurant.schedule/3` or `Endurant.schedule/4`.
+Use `Endurant.schedule/3` or `Endurant.schedule/4`. Pass a `DateTime` in any timezone. Endurant stores the corresponding UTC instant.
 
 ```elixir
 scheduled_at = DateTime.add(DateTime.utc_now(), 300, :second)

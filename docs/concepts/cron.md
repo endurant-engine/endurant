@@ -37,6 +37,17 @@ Options:
 - `:start_at` start boundary as UTC `DateTime` (`DateTime.utc_now/0` default)
 - `:end_at` optional end boundary as UTC `DateTime`
 
+Five fields specify minute, hour, day of month, month, and day of week. A sixth
+field at the beginning specifies seconds. Fields accept numbers, lists, inclusive
+ranges such as `1-5`, stepped ranges such as `1-9/2`, and wildcard steps such as
+`*/15`. Sunday is `0` or `7`.
+
+Cron expressions use wall-clock time in the selected timezone. During a spring
+clock change, a fire whose local time does not exist is skipped. When the clock
+moves back, a repeated local time fires only at its first occurrence. Non-UTC
+zones require a timezone database such as `tz` or `tzdata`. For example, with
+`tzdata` installed, configure `config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase`.
+
 Returns errors such as:
 
 - `{:error, :id_conflict}`
@@ -44,7 +55,8 @@ Returns errors such as:
 - `{:error, :invalid_cron_expression}`
 - `{:error, :invalid_timezone}`
 - `{:error, :invalid_window}`
-- `{:error, :outside_window}`
+- `{:error, :outside_window}` when the next occurrence falls after the end boundary
+- `{:error, :no_next_time}` when the calendar fields have no occurrence
 
 ## List Cron Schedules
 
@@ -142,5 +154,5 @@ Config cron semantics:
 
 - Names must be unique in config.
 - On startup, config crons are upserted by `name`.
-- Upsert overwrites schedule fields.
+- Restarting with the same expression and timezone preserves the next fire time, including overdue fires.
 - Startup sync does not delete non-config cron rows.
