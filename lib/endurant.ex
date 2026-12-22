@@ -31,8 +31,9 @@ defmodule Endurant do
   Queue runtime options.
 
   Supported keys:
-  - `:concurrency` maximum number of concurrently running executions for that queue.
-  - `:cached_limit` maximum number of cached executions tracked in-memory.
+  - `:concurrency` maximum number of concurrently running executions for that queue **on each node**.
+    It is not a cluster-wide limit: three nodes with `concurrency: 10` run up to 30 executions.
+  - `:cached_limit` maximum number of cached executions tracked in-memory, also per node.
   - `:cached_ttl_ms` maximum time a cached waiting executor stays in memory before it is released back to persisted waiting state.
   - `:poll_interval` queue polling interval in milliseconds.
   - `:lease_ms` execution lock lease in milliseconds.

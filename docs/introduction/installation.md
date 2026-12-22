@@ -79,6 +79,13 @@ end
 `db_log` defaults to `false`. Set it to `true` or a Logger level like `:debug`
 or `:info` if you want Endurant-issued database queries logged.
 
+`concurrency` is the number of executions of a queue that run at the same time
+**on each node**, so you can size it for the machine. It is not a cluster-wide
+limit: three nodes with `concurrency: 10` run up to 30 executions together, and
+adding a node adds capacity. Waiting executions do not count. If something needs
+a limit across the whole cluster, such as an external API, give it its own queue
+and configure that queue on one node only.
+
 `cached_ttl_ms` controls how long a waiting executor may stay cached in
 memory before it is shut down and left in durable waiting state.
 defaults to `:infinity`

@@ -19,5 +19,5 @@ Caching gives a tradeoff between latency and memory usage:
 
 Configured per queue in `Endurant.start_link/1`:
 
-- `cached_limit` - max cached executions kept in memory
+- `cached_limit` - max cached executions kept in memory on each node
 - `cached_ttl_ms` - max time a cached executor stays alive before it is released back to persisted waiting state
