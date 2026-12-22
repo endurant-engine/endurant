@@ -454,7 +454,18 @@ defmodule Endurant do
   end
 
   @doc """
-  Records a signal targeting an instance.
+  Sends a signal to an execution, addressed by execution id or `unique_id`.
+
+  ## Options
+
+    * `:instance` - the instance to target
+    * `:signal_id` - an id for this signal, such as the event id of a webhook.
+      Sending the same signal name and id again returns `:ok` without
+      delivering it a second time.
+
+  ## Example
+
+      Endurant.signal(execution_id, "payment_received", payload, signal_id: event_id)
   """
   @spec signal(binary(), String.t()) :: signal_result()
   def signal(execution_id, signal) when is_binary(execution_id) and is_binary(signal) do
@@ -484,7 +495,7 @@ defmodule Endurant do
       execution_id,
       signal,
       %{},
-      runtime_opts_from_public_opts!(opts)
+      signal_runtime_opts!(opts)
     )
   end
 
@@ -495,7 +506,7 @@ defmodule Endurant do
       execution_id,
       signal,
       payload,
-      runtime_opts_from_public_opts!(opts)
+      signal_runtime_opts!(opts)
     )
   end
 
@@ -604,6 +615,24 @@ defmodule Endurant do
     |> split_instance_from_keyword()
     |> elem(0)
     |> instance_runtime_opts!()
+  end
+
+  @spec signal_runtime_opts!(keyword()) :: keyword()
+  defp signal_runtime_opts!(opts) do
+    # A misspelled option would silently turn deduplication off.
+    opts = Keyword.validate!(opts, [:instance, :signal_id])
+
+    case Keyword.fetch(opts, :signal_id) do
+      :error ->
+        runtime_opts_from_public_opts!(opts)
+
+      {:ok, id} when is_binary(id) and byte_size(id) in 1..255 ->
+        opts |> runtime_opts_from_public_opts!() |> Keyword.put(:signal_id, id)
+
+      {:ok, id} ->
+        raise ArgumentError,
+              ":signal_id must be a string of 1 to 255 bytes, got: #{inspect(id)}"
+    end
   end
 
   @spec runtime_opts_and_local_opts!(keyword()) :: {keyword(), keyword()}

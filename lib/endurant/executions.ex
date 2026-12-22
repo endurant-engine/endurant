@@ -2548,6 +2548,7 @@ defmodule Endurant.Executions do
   Behavior is transactional:
 
     * lock execution row
+    * with `:signal_id`, stop here when the id was already accepted
     * append `:signal_received` event
     * if execution is `waiting` and the latest wait expects this signal,
       transition `waiting -> continuable`
@@ -2570,9 +2571,13 @@ defmodule Endurant.Executions do
     * `:prefix` - database schema prefix that contains Endurant tables/types.
       Defaults to `"public"`.
 
+    * `:signal_id` - id of this signal. A signal with the same name and id is
+      accepted once per execution, including its continue-as-new successors.
+
   ## Returns
 
-    * `:ok` when signal is recorded.
+    * `:ok` when signal is recorded, or was recorded before under the same
+      `:signal_id` (also when the execution has finished since).
     * `{:error, :not_found}` when execution id doesn't exist.
     * `{:error, :not_active}` when execution is in terminal/cancel path and
       should not accept new signals.
@@ -2585,22 +2590,47 @@ defmodule Endurant.Executions do
     signal_target = execution_id
     signal_name = normalize_signal(signal)
     wait_signal_key = signal_name
+    {signal_id, opts} = Keyword.pop(opts, :signal_id)
 
     case Endurant.DB.transaction(
            repo,
            fn ->
-             case resolve_signal_target(repo, prefix, signal_target, opts) do
+             execution = resolve_signal_target(repo, prefix, signal_target, opts)
+
+             # Checked before the status, so a sender that retries after the
+             # workflow has finished still learns that its signal was accepted.
+             repeated =
+               signal_id != nil and
+                 signal_id_known?(
+                   repo,
+                   prefix,
+                   execution,
+                   signal_target,
+                   signal_name,
+                   signal_id,
+                   opts
+                 )
+
+             case execution do
+               _execution when repeated ->
+                 :repeated
+
                nil ->
                  repo.rollback(signal_target_not_found_reason(repo, prefix, signal_target, opts))
 
                execution
                when execution.status in [:pending, :running, :waiting, :continuable, :abandoned] ->
-                 Events.append(
-                   execution.id,
-                   :signal_received,
-                   %{signal: signal_name, payload: payload || %{}},
-                   opts
-                 )
+                 event_payload = %{signal: signal_name, payload: payload || %{}}
+
+                 event_payload =
+                   if signal_id do
+                     insert_signal_id(repo, prefix, execution.id, signal_name, signal_id, opts)
+                     Map.put(event_payload, :signal_id, signal_id)
+                   else
+                     event_payload
+                   end
+
+                 Events.append(execution.id, :signal_received, event_payload, opts)
 
                  wakeup =
                    execution.status == :waiting and
@@ -2624,6 +2654,9 @@ defmodule Endurant.Executions do
            end,
            opts
          ) do
+      {:ok, :repeated} ->
+        :ok
+
       {:ok, %{execution: execution, wakeup: wakeup}} ->
         Telemetry.emit(
           [:execution, :signal_received],
@@ -4064,7 +4097,7 @@ defmodule Endurant.Executions do
 
     sql = """
     INSERT INTO #{prefix}.endurant_executions
-      (id, unique_id, queue, workflow_name, version, input, metadata, status, locked_by, locked_until, inserted_at, updated_at)
+      (id, unique_id, queue, workflow_name, version, input, metadata, status, locked_by, locked_until, inserted_at, updated_at, first_execution_id)
     VALUES
       (
         $1,
@@ -4078,7 +4111,8 @@ defmodule Endurant.Executions do
         $8,
         timezone('UTC', now()) + ($9::int * interval '1 millisecond'),
         timezone('UTC', now()),
-        timezone('UTC', now())
+        timezone('UTC', now()),
+        (SELECT COALESCE(first_execution_id, id) FROM #{prefix}.endurant_executions WHERE id = $10)
       )
     RETURNING id, input
     """
@@ -4095,7 +4129,8 @@ defmodule Endurant.Executions do
              input,
              Map.get(current, :metadata, %{}),
              worker_id,
-             lease_ms
+             lease_ms,
+             to_db_id(current.id)
            ],
            opts
          ).rows do
@@ -4181,13 +4216,66 @@ defmodule Endurant.Executions do
     case maybe_to_db_id(execution_or_unique_id) do
       {:ok, execution_id} ->
         case lock_execution(repo, prefix, execution_id, opts) do
-          nil -> lock_open_execution_by_unique_id(repo, prefix, execution_or_unique_id, opts)
+          nil -> lock_open_execution_for_signal(repo, prefix, execution_or_unique_id, opts)
           execution -> execution
         end
 
       :error ->
-        lock_open_execution_by_unique_id(repo, prefix, execution_or_unique_id, opts)
+        lock_open_execution_for_signal(repo, prefix, execution_or_unique_id, opts)
     end
+  end
+
+  @spec signal_id_known?(
+          module(),
+          String.t(),
+          map() | nil,
+          binary(),
+          String.t(),
+          String.t(),
+          keyword()
+        ) :: boolean()
+  defp signal_id_known?(repo, prefix, execution, target, signal, signal_id, opts) do
+    {target_sql, target_param} =
+      if execution do
+        {"WHERE id = $1", to_db_id(execution.id)}
+      else
+        {"WHERE unique_id = $1 ORDER BY inserted_at DESC, id DESC LIMIT 1", target}
+      end
+
+    sql = """
+    SELECT 1
+    FROM #{prefix}.endurant_signal_ids
+    WHERE first_execution_id = (
+      SELECT COALESCE(first_execution_id, id)
+      FROM #{prefix}.endurant_executions
+      #{target_sql}
+    )
+    AND signal = $2
+    AND signal_id = $3
+    """
+
+    query!(repo, sql, [target_param, signal, signal_id], opts).num_rows > 0
+  end
+
+  @spec insert_signal_id(module(), String.t(), binary(), String.t(), String.t(), keyword()) :: :ok
+  defp insert_signal_id(repo, prefix, execution_id, signal, signal_id, opts) do
+    sql = """
+    INSERT INTO #{prefix}.endurant_signal_ids (first_execution_id, signal, signal_id, execution_id)
+    SELECT COALESCE(first_execution_id, id), $2, $3, id
+    FROM #{prefix}.endurant_executions
+    WHERE id = $1
+    """
+
+    query!(repo, sql, [to_db_id(execution_id), signal, signal_id], opts)
+    :ok
+  end
+
+  # While the execution continues as new, the first query waits for its row lock
+  # and then finds it closed. The successor is only visible to a new query.
+  @spec lock_open_execution_for_signal(module(), String.t(), binary(), keyword()) :: map() | nil
+  defp lock_open_execution_for_signal(repo, prefix, unique_id, opts) do
+    lock_open_execution_by_unique_id(repo, prefix, unique_id, opts) ||
+      lock_open_execution_by_unique_id(repo, prefix, unique_id, opts)
   end
 
   @spec signal_target_not_found_reason(module(), String.t(), binary(), keyword()) ::
