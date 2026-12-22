@@ -62,6 +62,7 @@ defmodule Endurant.MixProject do
 
     concepts = [
       "docs/concepts/tasks.md",
+      "docs/concepts/replay.md",
       "docs/concepts/signals.md",
       "docs/concepts/continue_as_new.md",
       "docs/concepts/sleep.md",

@@ -1392,7 +1392,10 @@ defmodule Endurant.Executions do
                  Events.append(
                    execution_id,
                    :execution_waiting,
-                   %{mode: :signal, signal: signal_key},
+                   Map.merge(
+                     %{mode: :signal, signal: signal_key},
+                     Keyword.get(opts, :event_fields, %{})
+                   ),
                    opts
                  )
 
@@ -1592,12 +1595,15 @@ defmodule Endurant.Executions do
                  Events.append(
                    execution_id,
                    :execution_waiting,
-                   %{
-                     mode: :time,
-                     until: waiting_until_iso,
-                     delay_ms: delay_ms,
-                     wait_key: wait_key
-                   },
+                   Map.merge(
+                     %{
+                       mode: :time,
+                       until: waiting_until_iso,
+                       delay_ms: delay_ms,
+                       wait_key: wait_key
+                     },
+                     Keyword.get(opts, :event_fields, %{})
+                   ),
                    opts
                  )
 

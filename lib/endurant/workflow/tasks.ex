@@ -6,9 +6,12 @@ defmodule Endurant.Workflow.Tasks do
   alias Endurant.Telemetry
   alias Endurant.Workflow
   alias Endurant.Workflow.AsyncHandle
+  alias Endurant.Workflow.Replay
 
   @async_handles_key :endurant_workflow_async_handles
   @async_outcomes_key :endurant_workflow_async_outcomes
+  # Internal task option carrying the step fields recorded in `task_started`.
+  @step_opt :__endurant_step__
 
   # Sync
   @doc """
@@ -68,7 +71,9 @@ defmodule Endurant.Workflow.Tasks do
   @spec task(term(), String.t(), (term() -> term())) :: term()
   @spec task(term(), String.t(), (term() -> term()), keyword()) :: term()
   def task(input, name, fun, opts \\ []) when is_function(fun, 1) and is_list(opts) do
-    do_task(name, fn -> fun.(input) end, opts)
+    task_key = normalize_task_name!(name)
+    step_fields = Replay.next_step!("task", task_key, input: input)
+    do_task(name, fn -> fun.(input) end, Keyword.put(opts, @step_opt, step_fields))
   end
 
   @spec do_task(String.t(), (-> term()), keyword()) :: term()
@@ -92,7 +97,16 @@ defmodule Endurant.Workflow.Tasks do
         task_run_id = new_task_run_id()
         started_at = Telemetry.monotonic_time()
 
-        :ok = append_task_event(runtime, :task_started, task_event_payload(task_key, task_run_id))
+        step_fields = Keyword.get(opts, @step_opt, %{})
+
+        :ok =
+          append_task_event(
+            runtime,
+            :task_started,
+            Map.merge(task_event_payload(task_key, task_run_id), step_fields)
+          )
+
+        Replay.written(step_fields)
         emit_task(runtime, :started, %{count: 1})
 
         try do
@@ -100,7 +114,7 @@ defmodule Endurant.Workflow.Tasks do
           # so the first run and every replay take the same branches.
           result =
             Serialization.json_roundtrip!(
-              fun.(),
+              run_body(step_fields, fun),
               "result of task #{inspect(task_key)}"
             )
 
@@ -127,6 +141,11 @@ defmodule Endurant.Workflow.Tasks do
 
           result
         rescue
+          error in [Endurant.DuplicateStepError, Endurant.NondeterminismError] ->
+            # A nested step is wrong in the workflow code. The task itself did
+            # not fail, so this must not use up its attempts.
+            reraise error, __STACKTRACE__
+
           error in Endurant.SerializationError ->
             # Not retried: the task body would return the same kind of value.
             :ok =
@@ -252,7 +271,7 @@ defmodule Endurant.Workflow.Tasks do
       retry_delay = retry_delay_ms(attempt, opts)
       retry_wait_key = "#{task_key}:#{attempt}"
       emit_task(Workflow.runtime!(), :retry, %{count: 1, delay_ms: retry_delay, attempt: attempt})
-      Workflow.sleep(retry_wait_key, retry_delay)
+      Workflow.retry_sleep(retry_wait_key, retry_delay)
       do_task(name, fun, opts)
     else
       reraise(error, stacktrace)
@@ -275,7 +294,7 @@ defmodule Endurant.Workflow.Tasks do
       retry_delay = retry_delay_ms(attempt, opts)
       retry_wait_key = "#{task_key}:#{attempt}"
       emit_task(Workflow.runtime!(), :retry, %{count: 1, delay_ms: retry_delay, attempt: attempt})
-      Workflow.sleep(retry_wait_key, retry_delay)
+      Workflow.retry_sleep(retry_wait_key, retry_delay)
       do_task(name, fun, opts)
     else
       :erlang.raise(kind, reason, stacktrace)
@@ -319,6 +338,14 @@ defmodule Endurant.Workflow.Tasks do
   @spec task_async(term(), String.t(), (term() -> term())) :: Workflow.async_handle()
   @spec task_async(term(), String.t(), (term() -> term()), keyword()) :: Workflow.async_handle()
   def task_async(input, name, fun, opts \\ []) when is_function(fun, 1) and is_list(opts) do
+    task_key = normalize_task_name!(name)
+    step_fields = Replay.next_step!("task", task_key, input: input)
+    start_async(input, name, fun, Keyword.put(opts, @step_opt, step_fields))
+  end
+
+  @spec start_async(term(), String.t(), (term() -> term()), keyword()) ::
+          Workflow.async_handle()
+  defp start_async(input, name, fun, opts) do
     drain_async_messages()
     runtime = Workflow.runtime!()
     task_key = normalize_task_name!(name)
@@ -362,6 +389,8 @@ defmodule Endurant.Workflow.Tasks do
               end)
 
             Process.unlink(task.pid)
+            # The worker writes `task_started` (with the step fields) itself.
+            Replay.written(Keyword.get(opts, @step_opt))
 
             handle = %AsyncHandle{
               name: name,
@@ -726,7 +755,10 @@ defmodule Endurant.Workflow.Tasks do
            execution_id,
            worker_id,
            :task_started,
-           task_event_payload(task_key, task_run_id),
+           Map.merge(
+             task_event_payload(task_key, task_run_id),
+             Keyword.get(task_opts, @step_opt, %{})
+           ),
            runtime_opts
          ) do
       {:error, :not_running} ->
@@ -989,6 +1021,13 @@ defmodule Endurant.Workflow.Tasks do
 
     validate_unique_stream_keys!(entries)
 
+    # Every item is a step, numbered in list order when the stream is created,
+    # so the numbering does not depend on which items finish first.
+    entries =
+      Enum.map(entries, fn {key, item} ->
+        {key, item, Replay.next_step!("task", key, input: item)}
+      end)
+
     Stream.resource(
       fn ->
         %{
@@ -1073,19 +1112,23 @@ defmodule Endurant.Workflow.Tasks do
   end
 
   @spec fill_stream_slots(
-          [{String.t(), term()}],
+          [{String.t(), term(), map()}],
           %{String.t() => Workflow.async_handle()},
           pos_integer(),
           keyword(),
           (term() -> term())
-        ) :: {[{String.t(), term()}], %{String.t() => Workflow.async_handle()}}
+        ) :: {[{String.t(), term(), map()}], %{String.t() => Workflow.async_handle()}}
   defp fill_stream_slots(entries, in_flight, max_concurrency, task_opts, fun) do
     available = max(max_concurrency - map_size(in_flight), 0)
     {to_start, rest} = Enum.split(entries, available)
 
     in_flight =
-      Enum.reduce(to_start, in_flight, fn {key, item}, acc ->
-        Map.put(acc, key, task_async(item, key, fun, task_opts))
+      Enum.reduce(to_start, in_flight, fn {key, item, step_fields}, acc ->
+        Map.put(
+          acc,
+          key,
+          start_async(item, key, fun, Keyword.put(task_opts, @step_opt, step_fields))
+        )
       end)
 
     {rest, in_flight}
@@ -1108,6 +1151,12 @@ defmodule Endurant.Workflow.Tasks do
   end
 
   # Shared helpers
+
+  # Steps the task body takes are numbered below the task's own step.
+  @spec run_body(map(), (-> term())) :: term()
+  defp run_body(%{step: step_id}, fun), do: Replay.in_scope(step_id, fun)
+  defp run_body(_step_fields, fun), do: fun.()
+
   @spec max_attempts(keyword()) :: pos_integer()
   defp max_attempts(opts) do
     opts

@@ -41,6 +41,7 @@ defmodule Endurant.Workflow do
   @runtime_key :endurant_workflow_runtime
   alias Endurant.Events
   alias Endurant.Executions
+  alias Endurant.Workflow.Replay
 
   defmodule AsyncHandle do
     @moduledoc """
@@ -380,6 +381,18 @@ defmodule Endurant.Workflow do
   @spec sleep(String.t(), pos_integer(), keyword()) :: :ok | no_return()
   def sleep(wait_key, delay_ms, opts \\ [])
       when is_binary(wait_key) and is_integer(delay_ms) and delay_ms > 0 and is_list(opts) do
+    step_fields = Replay.next_step!("sleep", wait_key)
+    do_sleep(wait_key, delay_ms, opts, step_fields)
+  end
+
+  # Backoff waits between task retries: durable, but not a step of their own.
+  @doc false
+  @spec retry_sleep(String.t(), pos_integer()) :: :ok | no_return()
+  def retry_sleep(wait_key, delay_ms) when is_binary(wait_key) and is_integer(delay_ms) do
+    do_sleep(wait_key, delay_ms, [], nil)
+  end
+
+  defp do_sleep(wait_key, delay_ms, opts, step_fields) do
     runtime =
       runtime!()
       |> apply_wait_opts(opts)
@@ -389,7 +402,7 @@ defmodule Endurant.Workflow do
     else
       runtime = %{runtime | waits: MapSet.put(runtime.waits, wait_key)}
       put_runtime(runtime)
-      wait_for_time_resume(runtime, delay_ms, wait_key)
+      wait_for_time_resume(runtime, delay_ms, wait_key, step_fields)
     end
   end
 
@@ -427,6 +440,8 @@ defmodule Endurant.Workflow do
             "continue_as_new/2 expects :rollover_signals to be a boolean, got: #{inspect(rollover_signals)}"
     end
 
+    :ok = Replay.check_complete!()
+
     throw(
       {:endurant_continue_as_new,
        %{
@@ -440,8 +455,8 @@ defmodule Endurant.Workflow do
     )
   end
 
-  @spec wait_for_time_resume(map(), pos_integer(), String.t()) :: :ok | no_return()
-  defp wait_for_time_resume(runtime, delay_ms, wait_key) do
+  @spec wait_for_time_resume(map(), pos_integer(), String.t(), map() | nil) :: :ok | no_return()
+  defp wait_for_time_resume(runtime, delay_ms, wait_key, step_fields) do
     run_at = DateTime.add(DateTime.utc_now(), delay_ms, :millisecond)
 
     case Executions.mark_waiting_with_time_event_owned(
@@ -450,10 +465,10 @@ defmodule Endurant.Workflow do
            run_at,
            delay_ms,
            wait_key,
-           runtime.opts
+           Keyword.put(runtime.opts, :event_fields, step_fields || %{})
          ) do
       :ok ->
-        :ok
+        Replay.written(step_fields)
 
       {:error, :not_running} ->
         throw({:endurant_halt, :not_running})
@@ -527,39 +542,55 @@ defmodule Endurant.Workflow do
   end
 
   @doc """
-  Returns current workflow history event count.
+  Returns the number of events in this execution's history.
+
+  The value is fixed at the point of the run where it is read: on replay it
+  returns what the first run saw at the same point, not the current total.
+  So a check like `if history_length() > 10_000, do: continue_as_new(state)`
+  makes the same decision on every replay.
 
   Available only while running inside the workflow executor.
   """
   @spec history_length() :: non_neg_integer()
   def history_length do
-    runtime = runtime!()
-
-    case Events.history_length(runtime.execution_id, runtime.opts) do
-      event_count when is_integer(event_count) and event_count >= 0 ->
-        event_count
-
-      _ ->
-        Map.get(runtime, :history_length, 0)
-    end
+    observe_history().history_length
   end
 
   @doc """
-  Returns current workflow history size in bytes.
+  Returns the size of this execution's history in bytes.
+
+  Like `history_length/0`, on replay it returns the value the first run saw at
+  the same point.
 
   Available only while running inside the workflow executor.
   """
   @spec history_size() :: non_neg_integer()
   def history_size do
+    observe_history().history_size
+  end
+
+  @spec observe_history() :: %{
+          history_length: non_neg_integer(),
+          history_size: non_neg_integer()
+        }
+  defp observe_history do
     runtime = runtime!()
 
-    case Events.history_size(runtime.execution_id, runtime.opts) do
-      history_size_bytes when is_integer(history_size_bytes) and history_size_bytes >= 0 ->
-        history_size_bytes
+    Replay.observe(fn ->
+      history_length =
+        case Events.history_length(runtime.execution_id, runtime.opts) do
+          count when is_integer(count) and count >= 0 -> count
+          _ -> Map.get(runtime, :history_length, 0)
+        end
 
-      _ ->
-        Map.get(runtime, :history_size_bytes, 0)
-    end
+      history_size =
+        case Events.history_size(runtime.execution_id, runtime.opts) do
+          bytes when is_integer(bytes) and bytes >= 0 -> bytes
+          _ -> Map.get(runtime, :history_size_bytes, 0)
+        end
+
+      %{history_length: history_length, history_size: history_size}
+    end)
   end
 
   @doc false
@@ -574,6 +605,7 @@ defmodule Endurant.Workflow do
   def delete_runtime do
     Process.delete(@runtime_key)
     Endurant.Workflow.Tasks.delete_runtime_state()
+    Replay.delete()
     :ok
   end
 

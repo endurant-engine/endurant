@@ -63,6 +63,9 @@ defmodule MyApp.Workflows.DeviceWorkflow do
 end
 ```
 
+On replay, `history_length/0` and `history_size/0` return the values the first
+run saw at the same point, so the decision to continue as new does not change.
+
 ## Signals And Rollover
 
 By default, continue-as-new does **not** copy unused signals into the new

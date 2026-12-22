@@ -19,6 +19,7 @@ defmodule Endurant.Workflow.Signals do
   alias Endurant.Executions
   alias Endurant.Telemetry
   alias Endurant.Workflow
+  alias Endurant.Workflow.Replay
 
   @doc """
   Waits for the next payload of `name` and returns it.
@@ -39,6 +40,7 @@ defmodule Endurant.Workflow.Signals do
   @spec wait_signal(String.t(), keyword()) :: term() | no_return()
   def wait_signal(name, opts \\ []) when is_binary(name) and is_list(opts) do
     signal_key = normalize_signal_name!(name)
+    step_fields = Replay.next_step!("signal", signal_key, unique: false)
 
     runtime =
       Workflow.runtime!()
@@ -60,18 +62,18 @@ defmodule Endurant.Workflow.Signals do
             payload
 
           :empty ->
-            wait_for_signal_resume(refreshed_runtime, signal_key)
+            wait_for_signal_resume(refreshed_runtime, signal_key, step_fields)
         end
     end
   end
 
-  @spec wait_for_signal_resume(map(), String.t()) :: term() | no_return()
-  defp wait_for_signal_resume(runtime, signal_key) do
+  @spec wait_for_signal_resume(map(), String.t(), map()) :: term() | no_return()
+  defp wait_for_signal_resume(runtime, signal_key, step_fields) do
     wait_started_at = Telemetry.monotonic_time()
 
-    case enter_signal_wait(runtime, signal_key) do
+    case enter_signal_wait(runtime, signal_key, step_fields) do
       :ok ->
-        do_wait_for_signal_resume(runtime, signal_key, wait_started_at)
+        do_wait_for_signal_resume(runtime, signal_key, step_fields, wait_started_at)
 
       :signal_available ->
         refreshed_runtime = refresh_signal_runtime(runtime)
@@ -82,15 +84,17 @@ defmodule Endurant.Workflow.Signals do
             payload
 
           :empty ->
-            wait_for_signal_resume(refreshed_runtime, signal_key)
+            wait_for_signal_resume(refreshed_runtime, signal_key, step_fields)
         end
     end
   end
 
-  @spec enter_signal_wait(map(), String.t()) :: :ok | :signal_available | no_return()
-  defp enter_signal_wait(runtime, signal_key) do
+  @spec enter_signal_wait(map(), String.t(), map()) :: :ok | :signal_available | no_return()
+  defp enter_signal_wait(runtime, signal_key, step_fields) do
     wait_opts =
-      Keyword.put(runtime.opts, :after_signal_seq, Map.get(runtime, :loaded_signal_seq, 0))
+      runtime.opts
+      |> Keyword.put(:after_signal_seq, Map.get(runtime, :loaded_signal_seq, 0))
+      |> Keyword.put(:event_fields, step_fields)
 
     case Executions.mark_waiting_with_event_owned(
            runtime.execution_id,
@@ -99,6 +103,7 @@ defmodule Endurant.Workflow.Signals do
            wait_opts
          ) do
       :ok ->
+        Replay.written(step_fields)
         do_enter_signal_wait(runtime)
 
       {:error, :signal_available} ->
@@ -135,8 +140,8 @@ defmodule Endurant.Workflow.Signals do
     end
   end
 
-  @spec do_wait_for_signal_resume(map(), String.t(), integer()) :: term() | no_return()
-  defp do_wait_for_signal_resume(runtime, signal_key, wait_started_at) do
+  @spec do_wait_for_signal_resume(map(), String.t(), map(), integer()) :: term() | no_return()
+  defp do_wait_for_signal_resume(runtime, signal_key, step_fields, wait_started_at) do
     case await_resume() do
       :ok ->
         refreshed_runtime = refresh_signal_runtime(runtime)
@@ -158,7 +163,7 @@ defmodule Endurant.Workflow.Signals do
             # Woken without a signal. The execution is `running` again, so wait
             # through the normal path: that frees the queue slot and lets the
             # next signal wake it.
-            wait_for_signal_resume(refreshed_runtime, signal_key)
+            wait_for_signal_resume(refreshed_runtime, signal_key, step_fields)
         end
 
       {:error, :cancelled} ->

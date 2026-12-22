@@ -167,9 +167,11 @@ defmodule Endurant.Executor do
     }
 
     Workflow.put_runtime(runtime)
+    :ok = Workflow.Replay.init(history)
 
     try do
       result = workflow_module.run(execution.version, execution.input)
+      :ok = Workflow.Replay.check_complete!()
       {:ok, {:completed, result}}
     rescue
       error ->
@@ -994,6 +996,16 @@ defmodule Endurant.Executor do
   defp serialize_reason(other), do: %{reason: inspect(other)}
 
   @spec classify_execution_failure(binary(), term(), keyword()) :: :failed | :workflow_error
+  # These are fixed by deploying the right code, so the execution stays
+  # retryable instead of failing.
+  defp classify_execution_failure(
+         _execution_id,
+         {:exception, %module{}, _},
+         _opts
+       )
+       when module in [Endurant.DuplicateStepError, Endurant.NondeterminismError],
+       do: :workflow_error
+
   defp classify_execution_failure(execution_id, reason, opts) do
     if child_execution?(execution_id, opts) or terminal_failure_event?(execution_id, opts) or
          terminal_failure_module?(reason) do

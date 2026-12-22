@@ -24,7 +24,9 @@ source = task_source("fetch_user")
 ```
 
 Task names are important: Endurant keys task results by name. On replay, the
-result for the same task name is reused instead of rerunning the task.
+result for the same task name is reused instead of rerunning the task. So each
+name can be used only once per run, and replay checks that tasks are called in
+the same order with the same input. See [Replay](replay.md).
 
 `task_source/1` returns:
 
