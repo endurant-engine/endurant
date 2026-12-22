@@ -522,7 +522,12 @@ defmodule Endurant.Config do
   defp prefix!(opts) do
     case Keyword.fetch(opts, :prefix) do
       {:ok, prefix} when is_binary(prefix) ->
-        prefix
+        if prefix =~ ~r/^[a-z_][a-z0-9_]*$/ do
+          prefix
+        else
+          raise ArgumentError,
+                ":prefix must be a lowercase SQL identifier matching ^[a-z_][a-z0-9_]*$, got: #{inspect(prefix)}"
+        end
 
       {:ok, other} ->
         raise ArgumentError, ":prefix must be a binary, got: #{inspect(other)}"

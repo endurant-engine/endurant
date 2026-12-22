@@ -39,10 +39,13 @@ defmodule MyApp.Repo.Migrations.UpgradeEndurantToV2 do
   end
 
   def down do
-    Endurant.Migration.down(version: 1)
+    Endurant.Migration.down(version: 2)
   end
 end
 ```
+
+The rollback range includes the specified version. From V2, `down(version: 2)`
+undoes V2 alone. Using `down(version: 1)` would also undo V1 and drop the Endurant tables.
 
 ## 3. Add Endurant to `application.ex`
 

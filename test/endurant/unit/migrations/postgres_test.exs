@@ -51,6 +51,12 @@ defmodule Endurant.Migrations.PostgresTest do
     end
   end
 
+  test "migrations reject mixed-case prefixes that runtime queries would fold to lowercase" do
+    assert_raise ArgumentError, ~r/lowercase SQL identifier/, fn ->
+      Postgres.migrated_version(repo: FakeRepo, prefix: "TenantA")
+    end
+  end
+
   test "up is a no-op when already at target version" do
     Process.put(:repo_result, {:ok, %{rows: [["1"]]}})
 
