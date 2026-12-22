@@ -108,12 +108,7 @@ defmodule Endurant.ArchiveWorker do
   end
 
   def handle_info(:heartbeat, %__MODULE__{active?: true} = state) do
-    case Settings.heartbeat_lease(
-           state.setting_id,
-           state.owner,
-           state.lease_ms,
-           state.runtime_opts
-         ) do
+    case renew_lease(state) do
       :ok ->
         schedule(:heartbeat, state.heartbeat_ms)
         {:noreply, state}
@@ -153,7 +148,7 @@ defmodule Endurant.ArchiveWorker do
 
   @impl true
   def terminate(_reason, %__MODULE__{active?: true} = state) do
-    _ = Settings.release_lease(state.setting_id, state.owner, state.runtime_opts)
+    _ = Settings.release_lease(state.setting_id, state.owner, lease_opts(state))
     :ok
   end
 
@@ -185,7 +180,11 @@ defmodule Endurant.ArchiveWorker do
 
   @spec ensure_setting_and_acquire(state()) :: state()
   defp ensure_setting_and_acquire(%__MODULE__{} = state) do
-    case Archivers.put(state.archiver, %{"enabled" => false}, state.runtime_opts) do
+    case Settings.put_new(
+           Archivers.setting_id(state.archiver),
+           %{"archiver" => state.archiver, "enabled" => false},
+           state.runtime_opts
+         ) do
       :ok ->
         schedule(:retry_acquire, state.retry_ms)
         %{state | active?: false, fence: nil}
@@ -200,6 +199,8 @@ defmodule Endurant.ArchiveWorker do
   defp acquire_after_ensure(%__MODULE__{} = state) do
     case Settings.claim_lease(state.setting_id, state.owner, state.lease_ms, state.runtime_opts) do
       {:ok, fence} ->
+        state = %{state | fence: fence}
+
         case initialize_archiver(state) do
           :ok ->
             schedule(:heartbeat, state.heartbeat_ms)
@@ -207,7 +208,7 @@ defmodule Endurant.ArchiveWorker do
             %{state | active?: true, fence: fence}
 
           {:error, _reason} ->
-            _ = Settings.release_lease(state.setting_id, state.owner, state.runtime_opts)
+            _ = Settings.release_lease(state.setting_id, state.owner, lease_opts(state))
             schedule(:retry_acquire, state.retry_ms)
             %{state | active?: false, fence: nil}
         end
@@ -233,14 +234,14 @@ defmodule Endurant.ArchiveWorker do
     end
   end
 
-  @spec process_scan(state()) :: :ok
+  @spec process_scan(state()) :: :ok | {:error, term()}
   defp process_scan(%__MODULE__{} = state) do
     started_at = Telemetry.monotonic_time()
 
-    {outcome, fetched, pending, delivered} =
+    {result, fetched, pending, delivered} =
       with {:ok, module} <- archiver_module(state),
            {:ok, setting} <- archiver_setting(state),
-           {:ok, rows} <- fetch_execution_batch(state) do
+           {:ok, rows} <- fetch_execution_batch(state, setting["cursor"]) do
         last_row = List.last(rows)
 
         pending_rows =
@@ -260,11 +261,13 @@ defmodule Endurant.ArchiveWorker do
               archive_started_at = Telemetry.monotonic_time()
 
               result =
-                module.archive(
-                  Enum.map(pending_rows, &%{execution: &1.execution, events: &1.events}),
-                  Postgres.migrated_version(state.runtime_opts),
-                  archiver_callback_opts(state, setting)
-                )
+                with :ok <- renew_lease(state) do
+                  module.archive(
+                    Enum.map(pending_rows, &%{execution: &1.execution, events: &1.events}),
+                    Postgres.migrated_version(state.runtime_opts),
+                    archiver_callback_opts(state, setting)
+                  )
+                end
 
               Telemetry.emit(
                 [:archiver, :archive],
@@ -284,40 +287,31 @@ defmodule Endurant.ArchiveWorker do
               result
           end
 
-        delivered =
-          case result do
-            :ok ->
-              with :ok <- insert_deliveries(state, pending_rows),
-                   :ok <- advance_cursor(state, last_row) do
-                if pending > 0 do
-                  Telemetry.emit(
-                    [:archiver, :delivery_insert],
-                    %{count: pending},
-                    archiver_metadata(state, %{outcome: :ok})
-                  )
-                end
+        result =
+          with :ok <- result,
+               :ok <- record_delivery(state, pending_rows, last_row) do
+            if pending > 0 do
+              Telemetry.emit(
+                [:archiver, :delivery_insert],
+                %{count: pending},
+                archiver_metadata(state, %{outcome: :ok})
+              )
+            end
 
-                if last_row do
-                  Telemetry.emit(
-                    [:archiver, :cursor_advanced],
-                    %{count: 1},
-                    archiver_metadata(state, %{outcome: :ok})
-                  )
-                end
+            if last_row do
+              Telemetry.emit(
+                [:archiver, :cursor_advanced],
+                %{count: 1},
+                archiver_metadata(state, %{outcome: :ok})
+              )
+            end
 
-                pending
-              else
-                {:error, _reason} -> 0
-              end
-
-            {:error, _reason} ->
-              0
+            :ok
           end
 
-        {archive_result_outcome(result), fetched, pending, delivered}
+        {result, fetched, pending, if(result == :ok, do: pending, else: 0)}
       else
-        _ ->
-          {:error, 0, 0, 0}
+        {:error, _reason} = error -> {error, 0, 0, 0}
       end
 
     Telemetry.emit(
@@ -329,22 +323,25 @@ defmodule Endurant.ArchiveWorker do
         pending: pending,
         delivered: delivered
       },
-      archiver_metadata(state, %{outcome: outcome})
+      archiver_metadata(state, scan_result_metadata(result))
     )
 
-    :ok
+    result
   end
+
+  defp scan_result_metadata(:ok), do: %{outcome: :ok}
+  defp scan_result_metadata({:error, reason}), do: %{outcome: :error, reason: reason}
 
   @spec schedule(term(), non_neg_integer()) :: reference()
   defp schedule(message, delay_ms) do
     Process.send_after(self(), message, delay_ms)
   end
 
-  @spec fetch_execution_batch(state()) :: {:ok, [map()]}
-  defp fetch_execution_batch(%__MODULE__{} = state) do
+  @spec fetch_execution_batch(state(), map() | nil) :: {:ok, [map()]} | {:error, :transient_db}
+  defp fetch_execution_batch(%__MODULE__{} = state, cursor) do
     repo = Keyword.fetch!(state.runtime_opts, :repo)
     prefix = Keyword.fetch!(state.runtime_opts, :prefix)
-    {cursor_sql, cursor_params} = cursor_clause(state)
+    {cursor_sql, cursor_params} = cursor_clause(cursor)
 
     sql = """
     SELECT
@@ -354,6 +351,7 @@ defmodule Endurant.ArchiveWorker do
       e.workflow_name,
       e.version,
       e.input,
+      e.metadata,
       e.status::text,
       e.next_event_sequence,
       e.history_size_bytes,
@@ -376,7 +374,7 @@ defmodule Endurant.ArchiveWorker do
       'cancelled'::#{prefix}.endurant_execution_status,
       'continued_as_new'::#{prefix}.endurant_execution_status
     )
-    AND e.completed_at IS NOT NULL
+    AND e.completed_at <= timezone('UTC', now()) - interval '5 minutes'
     #{cursor_sql}
     ORDER BY e.completed_at ASC, e.id ASC
     LIMIT $#{length(cursor_params) + 2}
@@ -392,7 +390,7 @@ defmodule Endurant.ArchiveWorker do
 
     {:ok, Enum.map(rows, &execution_batch_row/1)}
   rescue
-    DBConnection.ConnectionError -> {:ok, []}
+    DBConnection.ConnectionError -> {:error, :transient_db}
   end
 
   @spec attach_events([map()], state()) :: [map()]
@@ -428,6 +426,32 @@ defmodule Endurant.ArchiveWorker do
     end)
   end
 
+  defp record_delivery(_state, [], nil), do: :ok
+
+  defp record_delivery(state, rows, last_row) do
+    repo = Keyword.fetch!(state.runtime_opts, :repo)
+
+    # The fenced cursor update locks the setting until receipts are durable.
+    case Endurant.DB.transaction(
+           repo,
+           fn ->
+             with :ok <- advance_cursor(state, last_row),
+                  :ok <- insert_deliveries(state, rows) do
+               :ok
+             else
+               {:error, reason} -> repo.rollback(reason)
+             end
+           end,
+           state.runtime_opts
+         ) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    DBConnection.ConnectionError -> {:error, :transient_db}
+    error in Postgrex.Error -> {:error, error}
+  end
+
   @spec insert_deliveries(state(), [map()]) :: :ok | {:error, :transient_db}
   defp insert_deliveries(_state, []), do: :ok
 
@@ -457,7 +481,7 @@ defmodule Endurant.ArchiveWorker do
     DBConnection.ConnectionError -> {:error, :transient_db}
   end
 
-  @spec advance_cursor(state(), map() | nil) :: :ok | {:error, :transient_db}
+  @spec advance_cursor(state(), map() | nil) :: :ok | {:error, :lock_lost | :transient_db}
   defp advance_cursor(_state, nil), do: :ok
 
   defp advance_cursor(%__MODULE__{} = state, row) do
@@ -465,7 +489,7 @@ defmodule Endurant.ArchiveWorker do
       state.archiver,
       row.execution.completed_at,
       row.execution.id,
-      state.runtime_opts
+      lease_opts(state)
     )
   end
 
@@ -477,6 +501,7 @@ defmodule Endurant.ArchiveWorker do
          workflow_name,
          version,
          input,
+         metadata,
          status,
          next_event_sequence,
          history_size_bytes,
@@ -496,6 +521,7 @@ defmodule Endurant.ArchiveWorker do
         workflow_name: workflow_name,
         version: version,
         input: input || %{},
+        metadata: metadata,
         status: parse_status(status),
         next_event_sequence: next_event_sequence,
         history_size_bytes: history_size_bytes,
@@ -523,9 +549,9 @@ defmodule Endurant.ArchiveWorker do
     }
   end
 
-  @spec cursor_clause(state()) :: {String.t(), list()}
-  defp cursor_clause(%__MODULE__{} = state) do
-    case Archivers.cursor(state.archiver, state.runtime_opts) do
+  @spec cursor_clause(map() | nil) :: {String.t(), list()}
+  defp cursor_clause(cursor) do
+    case cursor do
       %{"completed_at" => completed_at, "execution_id" => execution_id}
       when is_binary(completed_at) and is_binary(execution_id) ->
         {"AND (e.completed_at > $2 OR (e.completed_at = $2 AND e.id > $3))",
@@ -566,13 +592,35 @@ defmodule Endurant.ArchiveWorker do
     Archivers.resolve_module(state.archiver)
   end
 
-  @spec archiver_setting(state()) :: {:ok, map()} | {:error, :not_found | :transient_db}
+  @spec archiver_setting(state()) ::
+          {:ok, map()} | {:error, :not_found | :lock_lost | :transient_db}
   defp archiver_setting(%__MODULE__{} = state) do
     case Archivers.get(state.archiver, state.runtime_opts) do
-      nil -> {:error, :not_found}
-      {:error, :transient_db} -> {:error, :transient_db}
-      %{} = setting -> {:ok, setting}
+      nil ->
+        {:error, :not_found}
+
+      {:error, :transient_db} ->
+        {:error, :transient_db}
+
+      %{"enabled" => enabled} = setting when enabled in [true, "true"] ->
+        {:ok, setting}
+
+      %{} ->
+        {:error, :lock_lost}
     end
+  end
+
+  defp lease_opts(state) do
+    [
+      owner: state.owner,
+      fence: state.fence,
+      lease_id: state.setting_id,
+      enabled_setting_id: Archivers.setting_id(state.archiver)
+    ] ++ state.runtime_opts
+  end
+
+  defp renew_lease(state) do
+    Settings.heartbeat_lease(state.setting_id, state.owner, state.lease_ms, lease_opts(state))
   end
 
   @spec archiver_callback_opts(state(), map()) :: keyword()

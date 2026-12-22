@@ -193,11 +193,6 @@ defmodule Endurant.Pruner do
     prefix = Keyword.fetch!(state.runtime_opts, :prefix)
     started_at = Telemetry.monotonic_time()
 
-    cutoff =
-      DateTime.utc_now()
-      |> DateTime.add(-state.retention_ms, :millisecond)
-      |> DateTime.truncate(:microsecond)
-
     {pruned, deleted_events, deleted_deliveries} =
       Endurant.DB.transaction(
         repo,
@@ -207,7 +202,7 @@ defmodule Endurant.Pruner do
               repo,
               prefix,
               enabled_archivers,
-              cutoff,
+              state.retention_ms,
               state.batch_size,
               state.runtime_opts
             )
@@ -260,7 +255,7 @@ defmodule Endurant.Pruner do
           module(),
           String.t(),
           [String.t()],
-          DateTime.t(),
+          non_neg_integer(),
           pos_integer(),
           keyword()
         ) ::
@@ -269,7 +264,7 @@ defmodule Endurant.Pruner do
          repo,
          prefix,
          enabled_archivers,
-         cutoff,
+         retention_ms,
          batch_size,
          runtime_opts
        ) do
@@ -283,7 +278,12 @@ defmodule Endurant.Pruner do
       'continued_as_new'::#{prefix}.endurant_execution_status
     )
     AND e.completed_at IS NOT NULL
-    AND e.completed_at < $2
+    AND e.completed_at < timezone('UTC', now()) - $2::bigint * interval '1 millisecond'
+    AND NOT EXISTS (
+      SELECT 1 FROM #{prefix}.endurant_executions child
+      WHERE child.metadata->'child_workflow'->>'parent_execution_id' = e.id::text
+      AND child.status NOT IN ('completed', 'failed', 'cancelled', 'continued_as_new')
+    )
     AND (
       SELECT COUNT(DISTINCT d.backend)
       FROM #{prefix}.endurant_archive_deliveries d
@@ -298,7 +298,7 @@ defmodule Endurant.Pruner do
     Endurant.DB.query!(
       repo,
       sql,
-      [enabled_archivers, cutoff, length(enabled_archivers), batch_size],
+      [enabled_archivers, retention_ms, length(enabled_archivers), batch_size],
       runtime_opts
     ).rows
     |> Enum.map(fn [execution_id] -> execution_id end)

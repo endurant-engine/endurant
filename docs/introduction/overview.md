@@ -98,3 +98,8 @@ The same workflow style can also be used with scheduling APIs:
     "0 * * * *"
   )
 ```
+
+Archive workers scan terminal executions in completion-time order after a five-minute
+delay. PostgreSQL timestamps completion at transaction start. The delay allows
+transactions to commit before the cursor passes them. A completion transaction
+that stays open longer than five minutes can still fall behind the cursor.
