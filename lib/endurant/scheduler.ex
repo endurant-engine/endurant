@@ -58,6 +58,10 @@ defmodule Endurant.Scheduler do
 
   @impl true
   def init(opts) do
+    # Without this, terminate/2 is skipped on shutdown and the lease stays held
+    # until it expires.
+    Process.flag(:trap_exit, true)
+
     instance = Keyword.fetch!(opts, :instance)
     repo = Keyword.fetch!(opts, :repo)
     prefix = Keyword.get(opts, :prefix, @default_prefix)
@@ -103,7 +107,7 @@ defmodule Endurant.Scheduler do
   end
 
   @impl true
-  def handle_info(:heartbeat, %__MODULE__{active?: true} = state) do
+  def handle_info({:heartbeat, fence}, %__MODULE__{active?: true, fence: fence} = state) do
     case Settings.heartbeat_lease(
            state.setting_id,
            state.owner,
@@ -111,11 +115,14 @@ defmodule Endurant.Scheduler do
            state.runtime_opts
          ) do
       :ok ->
-        schedule(:heartbeat, state.heartbeat_ms)
+        schedule({:heartbeat, state.fence}, state.heartbeat_ms)
         {:noreply, state}
 
       {:error, :lock_lost} ->
-        schedule(:retry_acquire, state.retry_ms)
+        # Try again right away: if the lease row was reset or removed this
+        # node can take it back at once; if another node holds it, the claim
+        # returns :busy and falls back to the normal retry interval.
+        schedule(:retry_acquire, 0)
         {:noreply, %{state | active?: false, fence: nil}}
 
       {:error, :transient_db} ->
@@ -124,18 +131,15 @@ defmodule Endurant.Scheduler do
     end
   end
 
-  def handle_info(:heartbeat, %__MODULE__{} = state) do
-    schedule(:retry_acquire, state.retry_ms)
+  def handle_info({:heartbeat, _}, %__MODULE__{} = state) do
     {:noreply, state}
   end
 
   @impl true
-  def handle_info(:dispatch, %__MODULE__{active?: true} = state) do
-    case Settings.get(state.setting_id, state.runtime_opts) do
-      %{} ->
-        _ = Crons.dispatch_due(state.dispatch_limit, state.runtime_opts)
-        _ = Schedules.dispatch_due(state.dispatch_limit, state.runtime_opts)
-        schedule(:dispatch, state.dispatch_ms)
+  def handle_info({:dispatch, fence}, %__MODULE__{active?: true, fence: fence} = state) do
+    case dispatch_if_owner(state) do
+      {:ok, :dispatched} ->
+        schedule({:dispatch, state.fence}, state.dispatch_ms)
         {:noreply, state}
 
       _ ->
@@ -144,8 +148,45 @@ defmodule Endurant.Scheduler do
     end
   end
 
-  def handle_info(:dispatch, %__MODULE__{} = state) do
+  def handle_info({:dispatch, _}, %__MODULE__{} = state) do
     {:noreply, state}
+  end
+
+  def handle_info({:EXIT, _from, :normal}, %__MODULE__{} = state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:EXIT, _from, reason}, %__MODULE__{} = state) do
+    {:stop, reason, state}
+  end
+
+  defp dispatch_if_owner(state) do
+    opts = state.runtime_opts
+
+    sql = """
+    SELECT 1 FROM #{opts[:prefix]}.endurant_settings
+    WHERE id = $1 AND value->>'owner' = $2 AND (value->>'fence')::bigint = $3
+      AND (value->>'lease_until_ms')::bigint > floor(extract(epoch from clock_timestamp()) * 1000)
+    FOR SHARE
+    """
+
+    Endurant.DB.transaction(
+      opts[:repo],
+      fn ->
+        case Endurant.DB.query!(opts[:repo], sql, [state.setting_id, state.owner, state.fence]).rows do
+          [[1]] ->
+            Crons.dispatch_due(state.dispatch_limit, opts)
+            Schedules.dispatch_due(state.dispatch_limit, opts)
+            :dispatched
+
+          [] ->
+            :lock_lost
+        end
+      end,
+      opts
+    )
+  rescue
+    DBConnection.ConnectionError -> {:error, :transient_db}
   end
 
   @impl true
@@ -160,22 +201,10 @@ defmodule Endurant.Scheduler do
 
   @spec try_acquire(state()) :: state()
   defp try_acquire(%__MODULE__{} = state) do
-    case Settings.put_new(state.setting_id, %{}, state.runtime_opts) do
-      :ok ->
-        acquire_after_ensure(state)
-
-      {:error, :transient_db} ->
-        schedule(:retry_acquire, state.retry_ms)
-        %{state | active?: false, fence: nil}
-    end
-  end
-
-  @spec acquire_after_ensure(state()) :: state()
-  defp acquire_after_ensure(%__MODULE__{} = state) do
     case Settings.claim_lease(state.setting_id, state.owner, state.lease_ms, state.runtime_opts) do
       {:ok, fence} ->
-        schedule(:heartbeat, state.heartbeat_ms)
-        schedule(:dispatch, 0)
+        schedule({:heartbeat, fence}, state.heartbeat_ms)
+        schedule({:dispatch, fence}, 0)
         %{state | active?: true, fence: fence}
 
       :busy ->

@@ -227,6 +227,45 @@ defmodule Endurant.Integration.ScheduledTest do
              )
   end
 
+  test "a queued dispatch loses authority on expiry or a mismatched fence or owner", %{
+    runtime_opts: opts
+  } do
+    state = %Endurant.Scheduler{
+      setting_id: "stale",
+      owner: "worker",
+      fence: 1,
+      active?: true,
+      runtime_opts: opts,
+      dispatch_limit: 1,
+      dispatch_ms: 10_000
+    }
+
+    future = System.system_time(:millisecond) + 60_000
+
+    for {owner, fence, until_ms} <- [
+          {"worker", 1, 0},
+          {"worker", 2, future},
+          {"other", 1, future}
+        ] do
+      :ok =
+        Endurant.Settings.put(
+          "stale",
+          %{owner: owner, fence: fence, lease_until_ms: until_ms},
+          opts
+        )
+
+      assert {:noreply, %{active?: false, fence: nil}} =
+               Endurant.Scheduler.handle_info({:dispatch, 1}, state)
+    end
+  end
+
+  test "a dispatch timer from an earlier lease is dropped" do
+    state = %Endurant.Scheduler{fence: 2, active?: true}
+
+    assert {:noreply, ^state} = Endurant.Scheduler.handle_info({:dispatch, 1}, state)
+    refute_receive _, 20
+  end
+
   @spec wait_for_execution_status(
           Endurant.Config.instance_name(),
           binary(),

@@ -52,6 +52,10 @@ defmodule Endurant.Pruner do
 
   @impl true
   def init(opts) do
+    # Without this, terminate/2 is skipped on shutdown and the lease stays held
+    # until it expires.
+    Process.flag(:trap_exit, true)
+
     instance = Keyword.fetch!(opts, :instance)
     repo = Keyword.fetch!(opts, :repo)
     prefix = Keyword.get(opts, :prefix, @default_prefix)
@@ -118,6 +122,14 @@ defmodule Endurant.Pruner do
 
   def handle_info(:scan, %__MODULE__{} = state) do
     {:noreply, state}
+  end
+
+  def handle_info({:EXIT, _from, :normal}, %__MODULE__{} = state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:EXIT, _from, reason}, %__MODULE__{} = state) do
+    {:stop, reason, state}
   end
 
   @impl true
