@@ -163,7 +163,7 @@ defmodule Endurant.QueueManager do
         _ =
           Endurant.Executions.release_waiting_as_abandoned_owned(
             execution_id,
-            worker_id(state.instance, state.queue),
+            Map.get(info, :worker_id, worker_id(state.instance, state.queue)),
             state.opts
           )
 
@@ -235,6 +235,8 @@ defmodule Endurant.QueueManager do
   @spec spawn_executions(list(term()), map(), String.t(), pid(), keyword()) :: map()
   defp spawn_executions(executions, running, worker_id, manager, opts) do
     Enum.reduce(executions, running, fn execution, acc ->
+      worker_id = Map.get(execution, :worker_id) || worker_id
+
       exec_opts =
         Keyword.merge(
           opts,
@@ -249,7 +251,7 @@ defmodule Endurant.QueueManager do
           [:link, :monitor]
         )
 
-      Map.put(acc, ref, %{execution_id: Map.get(execution, :id), pid: pid})
+      Map.put(acc, ref, %{execution_id: Map.get(execution, :id), pid: pid, worker_id: worker_id})
     end)
   end
 
@@ -409,13 +411,15 @@ defmodule Endurant.QueueManager do
 
             case Endurant.Executions.mark_running(
                    info.execution_id,
-                   worker_id,
+                   Map.get(info, :worker_id, worker_id),
                    lease_ms(state.opts),
                    state.opts
                  ) do
               :ok ->
                 send(info.pid, :resume)
-                running = Map.put(state.running, ref, Map.take(info, [:execution_id, :pid]))
+
+                running =
+                  Map.put(state.running, ref, Map.take(info, [:execution_id, :pid, :worker_id]))
 
                 do_resume(
                   %{state | running: running, cached: cached_after_pop, ready: ready_queue},

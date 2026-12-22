@@ -68,25 +68,49 @@ defmodule Endurant.Workflow.Signals do
   @spec wait_for_signal_resume(map(), String.t()) :: term() | no_return()
   defp wait_for_signal_resume(runtime, signal_key) do
     wait_started_at = Telemetry.monotonic_time()
-    enter_signal_wait(runtime, signal_key)
-    do_wait_for_signal_resume(runtime, signal_key, wait_started_at)
+
+    case enter_signal_wait(runtime, signal_key) do
+      :ok ->
+        do_wait_for_signal_resume(runtime, signal_key, wait_started_at)
+
+      :signal_available ->
+        refreshed_runtime = refresh_signal_runtime(runtime)
+
+        case pop_signal(refreshed_runtime, signal_key) do
+          {:ok, payload, next_runtime} ->
+            Workflow.put_runtime(next_runtime)
+            payload
+
+          :empty ->
+            wait_for_signal_resume(refreshed_runtime, signal_key)
+        end
+    end
   end
 
-  @spec enter_signal_wait(map(), String.t()) :: :ok | no_return()
+  @spec enter_signal_wait(map(), String.t()) :: :ok | :signal_available | no_return()
   defp enter_signal_wait(runtime, signal_key) do
+    wait_opts =
+      Keyword.put(runtime.opts, :after_signal_seq, Map.get(runtime, :loaded_signal_seq, 0))
+
     case Executions.mark_waiting_with_event_owned(
            runtime.execution_id,
            runtime.worker_id,
            signal_key,
-           runtime.opts
+           wait_opts
          ) do
       :ok ->
-        :ok
+        do_enter_signal_wait(runtime)
+
+      {:error, :signal_available} ->
+        :signal_available
 
       {:error, :not_running} ->
         throw({:endurant_halt, :not_running})
     end
+  end
 
+  @spec do_enter_signal_wait(map()) :: :ok | no_return()
+  defp do_enter_signal_wait(runtime) do
     emit_signal(runtime, :wait_started, %{count: 1})
 
     case notify_waiting(runtime) do
@@ -131,7 +155,10 @@ defmodule Endurant.Workflow.Signals do
             payload
 
           :empty ->
-            do_wait_for_signal_resume(refreshed_runtime, signal_key, wait_started_at)
+            # Woken without a signal. The execution is `running` again, so wait
+            # through the normal path: that frees the queue slot and lets the
+            # next signal wake it.
+            wait_for_signal_resume(refreshed_runtime, signal_key)
         end
 
       {:error, :cancelled} ->

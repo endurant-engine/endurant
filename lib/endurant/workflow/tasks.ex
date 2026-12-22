@@ -457,19 +457,16 @@ defmodule Endurant.Workflow.Tasks do
   defp await_async_task_completion(%AsyncHandle{task: nil}), do: :ok
 
   defp await_async_task_completion(%AsyncHandle{} = handle) do
-    _ = Task.await(handle.task, :infinity)
-    :ok
+    wait_for_async_keys(MapSet.new([handle.task_key]))
   end
 
+  # Only async-task messages are consumed here. Other messages (for example
+  # heartbeat notifications for the executor) must stay in the mailbox.
   @spec drain_async_messages() :: :ok
   defp drain_async_messages do
-    receive do
-      message when is_tuple(message) ->
-        handle_async_message(message)
-        drain_async_messages()
-    after
-      0 ->
-        :ok
+    case receive_async_message(0) do
+      :ok -> drain_async_messages()
+      :timeout -> :ok
     end
   end
 
@@ -482,11 +479,56 @@ defmodule Endurant.Workflow.Tasks do
     if MapSet.size(pending) == 0 do
       :ok
     else
-      receive do
-        message when is_tuple(message) ->
-          handle_async_message(message)
-          wait_for_async_keys(pending)
-      end
+      :ok = receive_async_message(:infinity)
+      wait_for_async_keys(pending)
+    end
+  end
+
+  @spec receive_async_message(timeout()) :: :ok | :timeout
+  defp receive_async_message(timeout) do
+    refs = async_task_refs()
+
+    receive do
+      {:endurant_async_attempt_failed, _task_key} = message ->
+        handle_async_message(message)
+
+      {:endurant_async_done, _task_key, _outcome} = message ->
+        handle_async_message(message)
+
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(refs, ref) ->
+        handle_async_down(Map.fetch!(refs, ref), reason)
+
+      {ref, _reply} when is_map_key(refs, ref) ->
+        :ok
+    after
+      timeout -> :timeout
+    end
+  end
+
+  @spec async_task_refs() :: %{reference() => String.t()}
+  defp async_task_refs do
+    Enum.reduce(async_handles(), %{}, fn
+      {task_key, %AsyncHandle{task: %Task{ref: ref}}}, acc -> Map.put(acc, ref, task_key)
+      _other, acc -> acc
+    end)
+  end
+
+  # A worker that died without reporting (killed, linked crash, VM-level
+  # exit) would otherwise leave its key unresolved forever. The outcome
+  # message is always sent before the worker exits, so an unresolved key at
+  # this point means no outcome is coming.
+  @spec handle_async_down(String.t(), term()) :: :ok
+  defp handle_async_down(task_key, reason) do
+    if async_resolved?(task_key) do
+      :ok
+    else
+      put_async_outcomes(
+        Map.put(
+          async_outcomes(),
+          task_key,
+          {:error, %{kind: :exit, reason: inspect(reason)}}
+        )
+      )
     end
   end
 
@@ -1010,11 +1052,8 @@ defmodule Endurant.Workflow.Tasks do
 
     case Enum.find(task_keys, &async_resolved?/1) do
       nil ->
-        receive do
-          message when is_tuple(message) ->
-            handle_async_message(message)
-            wait_for_any_async_key(task_keys)
-        end
+        :ok = receive_async_message(:infinity)
+        wait_for_any_async_key(task_keys)
 
       key ->
         {:ok, key}

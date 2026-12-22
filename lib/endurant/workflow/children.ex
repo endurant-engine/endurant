@@ -210,7 +210,9 @@ defmodule Endurant.Workflow.Children do
             resolve_or_wait!(next_runtime, handle, state)
 
           :missing ->
-            do_wait_for_child_resume(refreshed_runtime, handle, wait_started_at)
+            # Woken without a child event: enter the wait again, so the
+            # execution does not hold its queue slot while idle.
+            wait_for_child_resume(refreshed_runtime, handle)
         end
 
       {:error, :cancelled} ->
@@ -524,7 +526,11 @@ defmodule Endurant.Workflow.Children do
 
   @spec payload_value(map(), String.t()) :: term()
   defp payload_value(payload, key) do
-    Map.get(payload, key) || Map.get(payload, String.to_atom(key))
+    # `false` is a legitimate value (e.g. a child result), so do not use `||`.
+    case Map.fetch(payload, key) do
+      {:ok, value} -> value
+      :error -> Map.get(payload, String.to_existing_atom(key))
+    end
   end
 
   @spec notify_waiting(map()) :: :cache | :release
