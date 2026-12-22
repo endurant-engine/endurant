@@ -4074,7 +4074,7 @@ defmodule Endurant.Executions do
         timezone('UTC', now()),
         timezone('UTC', now())
       )
-    RETURNING id
+    RETURNING id, input
     """
 
     case query!(
@@ -4093,13 +4093,15 @@ defmodule Endurant.Executions do
            ],
            opts
          ).rows do
-      [[_id]] ->
+      # Use the stored input, so the successor's first run sees the same
+      # (JSON) shape as any later replay of it.
+      [[_id, stored_input]] ->
         {:ok,
          %{
            id: next_execution_id,
            queue: current.queue,
            workflow: current.workflow,
-           input: input,
+           input: stored_input,
            status: :running,
            version: version,
            metadata: Map.get(current, :metadata, %{})

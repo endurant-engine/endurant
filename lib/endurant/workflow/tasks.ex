@@ -2,6 +2,7 @@ defmodule Endurant.Workflow.Tasks do
   @moduledoc false
 
   alias Endurant.Events
+  alias Endurant.Serialization
   alias Endurant.Telemetry
   alias Endurant.Workflow
   alias Endurant.Workflow.AsyncHandle
@@ -95,7 +96,13 @@ defmodule Endurant.Workflow.Tasks do
         emit_task(runtime, :started, %{count: 1})
 
         try do
-          result = fun.()
+          # Hand back the value as replay will see it (read from JSON storage),
+          # so the first run and every replay take the same branches.
+          result =
+            Serialization.json_roundtrip!(
+              fun.(),
+              "result of task #{inspect(task_key)}"
+            )
 
           :ok =
             append_task_event(
@@ -120,6 +127,24 @@ defmodule Endurant.Workflow.Tasks do
 
           result
         rescue
+          error in Endurant.SerializationError ->
+            # Not retried: the task body would return the same kind of value.
+            :ok =
+              append_task_event(runtime, :task_failed, %{
+                task: task_key,
+                task_run_id: task_run_id,
+                error: format_error(error)
+              })
+
+            emit_task(
+              runtime,
+              :failed,
+              %{count: 1, duration_ms: Telemetry.duration_ms(started_at), attempt: attempts + 1},
+              %{error_kind: Telemetry.error_kind(format_error(error))}
+            )
+
+            reraise error, __STACKTRACE__
+
           error ->
             :ok =
               append_task_event(runtime, :task_failed, %{
@@ -712,7 +737,8 @@ defmodule Endurant.Workflow.Tasks do
         emit_task(telemetry_metadata, :started, %{count: 1})
 
         try do
-          result = fun.(input)
+          result =
+            Serialization.json_roundtrip!(fun.(input), "result of task #{inspect(task_key)}")
 
           case Events.append_if_running_owned(
                  execution_id,
@@ -735,6 +761,27 @@ defmodule Endurant.Workflow.Tasks do
               :ok
           end
         rescue
+          error in Endurant.SerializationError ->
+            # Not retried: the task body would return the same kind of value.
+            _ =
+              Events.append_if_running_owned(
+                execution_id,
+                worker_id,
+                :task_failed,
+                task_event_payload(task_key, task_run_id, %{error: format_error(error)}),
+                runtime_opts
+              )
+
+            send(owner, {:endurant_async_attempt_failed, task_key})
+
+            send(
+              owner,
+              {:endurant_async_done, task_key,
+               {:error, async_failure_reason({:exception, error})}}
+            )
+
+            :ok
+
           error ->
             handle_async_failure(
               owner,

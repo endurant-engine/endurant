@@ -22,10 +22,10 @@ defmodule Endurant.Integration.DXTest do
               end)
 
             task(nil, "send_email", fn _ ->
-              if user.premium do
-                Endurant.TestSupport.WorkflowHelpers.Mailer.send_priority(user.id)
+              if user["premium"] do
+                Endurant.TestSupport.WorkflowHelpers.Mailer.send_priority(user["id"])
               else
-                Endurant.TestSupport.WorkflowHelpers.Mailer.send_regular(user.id)
+                Endurant.TestSupport.WorkflowHelpers.Mailer.send_regular(user["id"])
               end
             end)
 
