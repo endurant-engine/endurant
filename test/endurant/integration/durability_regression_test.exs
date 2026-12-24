@@ -72,6 +72,39 @@ defmodule Endurant.Integration.DurabilityRegressionTest do
     def run(_version, _input), do: %{"done" => true}
   end
 
+  defmodule ChildWaitWorkflow do
+    use Endurant.Workflow, version: "1"
+
+    workflow do
+      queue("orders")
+      unique_id(fn input -> "durability-child-wait:#{input["id"]}" end)
+    end
+
+    @impl Endurant.Workflow
+    def run(_version, input) do
+      %{"child" => child_workflow("child", SignalWaitWorkflow, %{"id" => input["id"]})}
+    end
+  end
+
+  test "a wake-up without a child event does not block the queue or lose the child result", %{
+    engine_name: engine_name,
+    runtime_opts: runtime_opts
+  } do
+    {:ok, parent} = Endurant.insert(ChildWaitWorkflow, %{"id" => "p"}, instance: engine_name)
+    wait_until_waiting!(parent.id, 1, runtime_opts)
+
+    :ok = Endurant.Executions.mark_continuable(parent.id, runtime_opts)
+
+    # It goes back to a real wait. The queue has one slot, which must be free
+    # for the child to finish.
+    wait_until_waiting!(parent.id, 2, runtime_opts)
+    child = "durability-signal-wait:p"
+    :ok = Endurant.signal(child, "go", %{"n" => 1}, instance: engine_name)
+
+    assert {:ok, %{status: :completed, result: %{child: %{signal: %{n: 1}}}}} =
+             PostgresHelper.wait_for_execution!(parent.id, 5_000, runtime_opts)
+  end
+
   test "a wake-up without a signal does not block the queue or lose the next signal", %{
     engine_name: engine_name,
     runtime_opts: runtime_opts
@@ -181,12 +214,7 @@ defmodule Endurant.Integration.DurabilityRegressionTest do
     {:ok, execution} =
       Endurant.insert(CappedWorkflowError, %{id: "cap3"}, instance: engine_name)
 
-    Process.sleep(1_000)
-
-    assert %{status: :workflow_error} =
-             execution_state = Endurant.Executions.get(execution.id, runtime_opts)
-
-    assert 3 == workflow_error_attempts(execution_state)
+    wait_until_attempts!(execution.id, 3, runtime_opts)
 
     # Parked: no further automatic attempts.
     Process.sleep(500)
@@ -248,6 +276,22 @@ defmodule Endurant.Integration.DurabilityRegressionTest do
       true ->
         Process.sleep(25)
         wait_until_waiting!(execution_id, count, runtime_opts, attempts - 1)
+    end
+  end
+
+  defp wait_until_attempts!(execution_id, count, runtime_opts, tries \\ 200) do
+    execution = Endurant.Executions.get(execution_id, runtime_opts)
+
+    cond do
+      execution.status == :workflow_error and workflow_error_attempts(execution) == count ->
+        :ok
+
+      tries == 0 ->
+        flunk("expected #{count} attempts, got: #{inspect(execution.metadata)}")
+
+      true ->
+        Process.sleep(25)
+        wait_until_attempts!(execution_id, count, runtime_opts, tries - 1)
     end
   end
 
