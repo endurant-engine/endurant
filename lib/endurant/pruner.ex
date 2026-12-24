@@ -88,7 +88,10 @@ defmodule Endurant.Pruner do
     {:noreply, try_acquire(state)}
   end
 
-  def handle_info(:heartbeat, %__MODULE__{active?: true} = state) do
+  # Timers carry the fence of the lease they were started for. One that is still
+  # pending when the lease is lost and regained is dropped; otherwise it would
+  # start a second loop.
+  def handle_info({:heartbeat, fence}, %__MODULE__{active?: true, fence: fence} = state) do
     case Settings.heartbeat_lease(
            state.setting_id,
            state.owner,
@@ -96,7 +99,7 @@ defmodule Endurant.Pruner do
            state.runtime_opts
          ) do
       :ok ->
-        schedule(:heartbeat, state.heartbeat_ms)
+        schedule({:heartbeat, state.fence}, state.heartbeat_ms)
         {:noreply, state}
 
       {:error, :lock_lost} ->
@@ -109,18 +112,17 @@ defmodule Endurant.Pruner do
     end
   end
 
-  def handle_info(:heartbeat, %__MODULE__{} = state) do
-    schedule(:retry_acquire, state.retry_ms)
+  def handle_info({:heartbeat, _fence}, %__MODULE__{} = state) do
     {:noreply, state}
   end
 
-  def handle_info(:scan, %__MODULE__{active?: true} = state) do
+  def handle_info({:scan, fence}, %__MODULE__{active?: true, fence: fence} = state) do
     _ = process_scan(state)
-    schedule(:scan, state.scan_ms)
+    schedule({:scan, state.fence}, state.scan_ms)
     {:noreply, state}
   end
 
-  def handle_info(:scan, %__MODULE__{} = state) do
+  def handle_info({:scan, _fence}, %__MODULE__{} = state) do
     {:noreply, state}
   end
 
@@ -146,8 +148,8 @@ defmodule Endurant.Pruner do
   defp try_acquire(%__MODULE__{} = state) do
     case Settings.claim_lease(state.setting_id, state.owner, state.lease_ms, state.runtime_opts) do
       {:ok, fence} ->
-        schedule(:heartbeat, state.heartbeat_ms)
-        schedule(:scan, 0)
+        schedule({:heartbeat, fence}, state.heartbeat_ms)
+        schedule({:scan, fence}, 0)
         %{state | active?: true, fence: fence}
 
       :busy ->

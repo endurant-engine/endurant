@@ -107,10 +107,13 @@ defmodule Endurant.ArchiveWorker do
     {:noreply, try_acquire(state)}
   end
 
-  def handle_info(:heartbeat, %__MODULE__{active?: true} = state) do
+  # Timers carry the fence of the lease they were started for. One that is still
+  # pending when the lease is lost and regained is dropped; otherwise it would
+  # start a second loop.
+  def handle_info({:heartbeat, fence}, %__MODULE__{active?: true, fence: fence} = state) do
     case renew_lease(state) do
       :ok ->
-        schedule(:heartbeat, state.heartbeat_ms)
+        schedule({:heartbeat, state.fence}, state.heartbeat_ms)
         {:noreply, state}
 
       {:error, :lock_lost} ->
@@ -123,18 +126,17 @@ defmodule Endurant.ArchiveWorker do
     end
   end
 
-  def handle_info(:heartbeat, %__MODULE__{} = state) do
-    schedule(:retry_acquire, state.retry_ms)
+  def handle_info({:heartbeat, _fence}, %__MODULE__{} = state) do
     {:noreply, state}
   end
 
-  def handle_info(:scan, %__MODULE__{active?: true} = state) do
+  def handle_info({:scan, fence}, %__MODULE__{active?: true, fence: fence} = state) do
     _ = process_scan(state)
-    schedule(:scan, state.scan_ms)
+    schedule({:scan, state.fence}, state.scan_ms)
     {:noreply, state}
   end
 
-  def handle_info(:scan, %__MODULE__{} = state) do
+  def handle_info({:scan, _fence}, %__MODULE__{} = state) do
     {:noreply, state}
   end
 
@@ -203,8 +205,8 @@ defmodule Endurant.ArchiveWorker do
 
         case initialize_archiver(state) do
           :ok ->
-            schedule(:heartbeat, state.heartbeat_ms)
-            schedule(:scan, 0)
+            schedule({:heartbeat, fence}, state.heartbeat_ms)
+            schedule({:scan, fence}, 0)
             %{state | active?: true, fence: fence}
 
           {:error, _reason} ->
