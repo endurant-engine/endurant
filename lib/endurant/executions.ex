@@ -425,12 +425,12 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions e
     SET
       status = 'running'::#{prefix}.endurant_execution_status,
-      locked_by = $3,
+      locked_by = $3 || ':' || gen_random_uuid()::text,
       locked_until = timezone('UTC', now()) + ($4::int * interval '1 millisecond'),
       updated_at = timezone('UTC', now())
     FROM candidate
     WHERE e.id = candidate.id
-    RETURNING e.id, e.workflow_name, e.input, e.version, candidate.status::text
+    RETURNING e.id, e.workflow_name, e.input, e.version, candidate.status::text, e.locked_by
     """
 
     case Endurant.DB.transaction(
@@ -441,7 +441,7 @@ defmodule Endurant.Executions do
                |> query!(sql, [queue, limit, worker_id, lease_ms], opts)
                |> Map.fetch!(:rows)
 
-             Enum.map(rows, fn [id, workflow_name, input, version, previous_status] ->
+             Enum.map(rows, fn [id, workflow_name, input, version, previous_status, owner] ->
                previous_status = parse_status(previous_status)
 
                execution = %{
@@ -451,11 +451,12 @@ defmodule Endurant.Executions do
                  input: input,
                  status: :running,
                  version: version,
+                 worker_id: owner,
                  previous_status: previous_status
                }
 
                if previous_status == :abandoned do
-                 Events.append(execution.id, :execution_resumed, %{worker_id: worker_id}, opts)
+                 Events.append(execution.id, :execution_resumed, %{worker_id: owner}, opts)
                end
 
                execution
@@ -562,7 +563,15 @@ defmodule Endurant.Executions do
                     opts
                   ) do
                {:ok, execution} ->
-                 metadata = clear_workflow_error_retry_metadata(execution.metadata)
+                 # Automatic and manual workflow-error retries keep the attempt
+                 # count so `max_attempts` holds; it is cleared once the run
+                 # makes progress (reaches a wait or completes).
+                 metadata =
+                   if Keyword.get(opts, :skip_started_event, false) do
+                     execution.metadata
+                   else
+                     clear_workflow_error_retry_metadata(execution.metadata)
+                   end
 
                  case query!(repo, sql, [execution_id, worker_id, metadata], opts).rows do
                    [[queue, workflow_name, version, inserted_at]] ->
@@ -649,6 +658,7 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions
     SET
       status = 'completed'::#{prefix}.endurant_execution_status,
+      metadata = metadata #- '{endurant,workflow_error}',
       completed_at = timezone('UTC', now()),
       locked_by = NULL,
       locked_until = NULL,
@@ -1297,6 +1307,7 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions
     SET
       status = 'waiting'::#{prefix}.endurant_execution_status,
+      metadata = metadata #- '{endurant,workflow_error}',
       waiting_until = $3,
       updated_at = timezone('UTC', now())
     WHERE id = $1
@@ -1338,7 +1349,7 @@ defmodule Endurant.Executions do
       longer owned by `worker_id`, or the lease is not valid.
   """
   @spec mark_waiting_with_event_owned(binary(), String.t(), String.t(), keyword()) ::
-          :ok | {:error, :not_running}
+          :ok | {:error, :not_running | :signal_available}
   def mark_waiting_with_event_owned(execution_id, worker_id, signal_key, opts \\ [])
       when is_binary(worker_id) and is_binary(signal_key) do
     repo = repo!(opts)
@@ -1349,6 +1360,7 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions
     SET
       status = 'waiting'::#{prefix}.endurant_execution_status,
+      metadata = metadata #- '{endurant,workflow_error}',
       waiting_until = NULL,
       updated_at = timezone('UTC', now())
     WHERE id = $1
@@ -1363,10 +1375,27 @@ defmodule Endurant.Executions do
            fn ->
              case query!(repo, sql, [execution_id_db, worker_id], opts).num_rows do
                1 ->
+                 # A matching signal may have been committed after the workflow
+                 # last read its history, while the row was still `running`.
+                 # That sender did not wake us, so do not go to sleep on it.
+                 if signal_received_after?(
+                      repo,
+                      prefix,
+                      execution_id_db,
+                      signal_key,
+                      Keyword.get(opts, :after_signal_seq, 0),
+                      opts
+                    ) do
+                   repo.rollback(:signal_available)
+                 end
+
                  Events.append(
                    execution_id,
                    :execution_waiting,
-                   %{mode: :signal, signal: signal_key},
+                   Map.merge(
+                     %{mode: :signal, signal: signal_key},
+                     Keyword.get(opts, :event_fields, %{})
+                   ),
                    opts
                  )
 
@@ -1393,9 +1422,25 @@ defmodule Endurant.Executions do
 
         :ok
 
-      {:error, :not_running} ->
-        {:error, :not_running}
+      {:error, reason} when reason in [:not_running, :signal_available] ->
+        {:error, reason}
     end
+  end
+
+  @spec signal_received_after?(module(), String.t(), binary(), String.t(), integer(), keyword()) ::
+          boolean()
+  defp signal_received_after?(repo, prefix, execution_id_db, signal_key, after_seq, opts) do
+    sql = """
+    SELECT 1
+    FROM #{prefix}.endurant_events
+    WHERE execution_id = $1
+    AND sequence > $2
+    AND type = 'signal_received'::#{prefix}.endurant_event_type
+    AND payload->>'signal' = $3
+    LIMIT 1
+    """
+
+    query!(repo, sql, [execution_id_db, after_seq, signal_key], opts).num_rows > 0
   end
 
   @doc false
@@ -1435,6 +1480,7 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions
     SET
       status = 'waiting'::#{prefix}.endurant_execution_status,
+      metadata = metadata #- '{endurant,workflow_error}',
       waiting_until = NULL,
       updated_at = timezone('UTC', now())
     WHERE id = $1
@@ -1531,6 +1577,7 @@ defmodule Endurant.Executions do
     UPDATE #{prefix}.endurant_executions
     SET
       status = 'waiting'::#{prefix}.endurant_execution_status,
+      metadata = metadata #- '{endurant,workflow_error}',
       waiting_until = $3,
       updated_at = timezone('UTC', now())
     WHERE id = $1
@@ -1548,12 +1595,15 @@ defmodule Endurant.Executions do
                  Events.append(
                    execution_id,
                    :execution_waiting,
-                   %{
-                     mode: :time,
-                     until: waiting_until_iso,
-                     delay_ms: delay_ms,
-                     wait_key: wait_key
-                   },
+                   Map.merge(
+                     %{
+                       mode: :time,
+                       until: waiting_until_iso,
+                       delay_ms: delay_ms,
+                       wait_key: wait_key
+                     },
+                     Keyword.get(opts, :event_fields, %{})
+                   ),
                    opts
                  )
 
@@ -1774,7 +1824,7 @@ defmodule Endurant.Executions do
                  end
                end)
 
-             Enum.map(rows, fn {branch, [id, workflow_name, input, version]} ->
+             Enum.map(rows, fn {branch, [id, workflow_name, input, version, owner]} ->
                execution = %{
                  id: to_app_id(id),
                  queue: queue,
@@ -1782,6 +1832,7 @@ defmodule Endurant.Executions do
                  input: input,
                  status: :running,
                  version: version,
+                 worker_id: owner,
                  claim_branch: branch,
                  previous_status: claim_branch_previous_status(branch),
                  start_confirmed: claim_branch_start_confirmed?(branch),
@@ -1789,7 +1840,7 @@ defmodule Endurant.Executions do
                }
 
                if claim_branch_emits_resumed_event?(branch) do
-                 Events.append(execution.id, :execution_resumed, %{worker_id: worker_id}, opts)
+                 Events.append(execution.id, :execution_resumed, %{worker_id: owner}, opts)
                end
 
                execution
@@ -2115,44 +2166,39 @@ defmodule Endurant.Executions do
             append_abandoned_execution_events(repo, prefix, to_app_id(id), abandoned_at, opts)
           end)
 
+          # Cancelling executions nobody will finalize: the owner's lease
+          # expired, or there never was an owner (a pending/unclaimed row whose
+          # canceller died between `cancelling` and `cancelled`). Finalize them
+          # through the normal path so parents are notified and close policies
+          # for their own children run.
           expire_cancelling_sql = """
-          WITH expired_cancelling AS (
-            SELECT e.id
-            FROM #{prefix}.endurant_executions e
-            WHERE e.status = 'cancelling'::#{prefix}.endurant_execution_status
-            AND ($1::text IS NULL OR e.queue = $1)
-            AND e.locked_until IS NOT NULL
-            AND e.locked_until <= timezone('UTC', now())
-            ORDER BY e.locked_until ASC
-            LIMIT $2
-            FOR UPDATE SKIP LOCKED
+          SELECT e.id
+          FROM #{prefix}.endurant_executions e
+          WHERE e.status = 'cancelling'::#{prefix}.endurant_execution_status
+          AND ($1::text IS NULL OR e.queue = $1)
+          AND (
+            e.locked_until IS NULL
+            OR e.locked_until <= timezone('UTC', now())
           )
-          UPDATE #{prefix}.endurant_executions e
-          SET
-            status = 'cancelled'::#{prefix}.endurant_execution_status,
-            completed_at = timezone('UTC', now()),
-            waiting_until = NULL,
-            locked_by = NULL,
-            locked_until = NULL,
-            updated_at = timezone('UTC', now())
-          FROM expired_cancelling
-          WHERE e.id = expired_cancelling.id
-          RETURNING e.id, e.queue, e.workflow_name, e.version, e.inserted_at
+          ORDER BY e.updated_at ASC
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
           """
 
           cancelled_rows = query!(repo, expire_cancelling_sql, [queue, limit], opts).rows
 
-          cancelled_telemetry =
-            Enum.map(cancelled_rows, fn [id, queue_name, workflow_name, version, inserted_at] ->
-              Events.append(to_app_id(id), :execution_cancelled, %{}, opts)
+          {cancelled_telemetry, cancelled_child_metrics} =
+            Enum.reduce(cancelled_rows, {[], []}, fn [id], {contexts, metrics} ->
+              case finalize_cancel_in_tx(repo, prefix, id, opts) do
+                {execution_context, child_metric} ->
+                  {[execution_context | contexts], [child_metric | metrics]}
 
-              %{
-                queue: queue_name,
-                workflow: workflow_name,
-                version: version,
-                inserted_at: inserted_at
-              }
+                :ok ->
+                  {contexts, metrics}
+              end
             end)
+
+          cancelled_telemetry = Enum.reverse(cancelled_telemetry)
 
           recover_order = recover_runnable_branch_order(opts)
 
@@ -2201,7 +2247,11 @@ defmodule Endurant.Executions do
                 ]
             end)
 
-          %{cancelled: cancelled_telemetry, recovered: Enum.reverse(recovered_telemetry)}
+          %{
+            cancelled: cancelled_telemetry,
+            cancelled_child_metrics: cancelled_child_metrics,
+            recovered: Enum.reverse(recovered_telemetry)
+          }
         end,
         opts
       )
@@ -2209,6 +2259,8 @@ defmodule Endurant.Executions do
         {:ok, telemetry} -> telemetry
         {:error, reason} -> raise "recover_expired_locks failed: #{inspect(reason)}"
       end
+
+    Enum.each(telemetry.cancelled_child_metrics, &emit_child_metric/1)
 
     Enum.each(telemetry.cancelled, fn execution_context ->
       Telemetry.emit(
@@ -2276,12 +2328,12 @@ defmodule Endurant.Executions do
     SET
       status = 'running'::#{prefix}.endurant_execution_status,
       waiting_until = NULL,
-      locked_by = $3,
+      locked_by = $3 || ':' || gen_random_uuid()::text,
       locked_until = timezone('UTC', now()) + ($4::int * interval '1 millisecond'),
       updated_at = timezone('UTC', now())
     FROM candidate
     WHERE e.id = candidate.id
-    RETURNING e.id, e.workflow_name, e.input, e.version
+    RETURNING e.id, e.workflow_name, e.input, e.version, e.locked_by
     """
   end
 
@@ -2303,12 +2355,12 @@ defmodule Endurant.Executions do
     SET
       status = 'running'::#{prefix}.endurant_execution_status,
       waiting_until = NULL,
-      locked_by = $3,
+      locked_by = $3 || ':' || gen_random_uuid()::text,
       locked_until = timezone('UTC', now()) + ($4::int * interval '1 millisecond'),
       updated_at = timezone('UTC', now())
     FROM candidate
     WHERE e.id = candidate.id
-    RETURNING e.id, e.workflow_name, e.input, e.version
+    RETURNING e.id, e.workflow_name, e.input, e.version, e.locked_by
     """
   end
 
@@ -2330,12 +2382,12 @@ defmodule Endurant.Executions do
     SET
       status = 'running'::#{prefix}.endurant_execution_status,
       waiting_until = NULL,
-      locked_by = $3,
+      locked_by = $3 || ':' || gen_random_uuid()::text,
       locked_until = timezone('UTC', now()) + ($4::int * interval '1 millisecond'),
       updated_at = timezone('UTC', now())
     FROM candidate
     WHERE e.id = candidate.id
-    RETURNING e.id, e.workflow_name, e.input, e.version
+    RETURNING e.id, e.workflow_name, e.input, e.version, e.locked_by
     """
   end
 
@@ -2496,6 +2548,7 @@ defmodule Endurant.Executions do
   Behavior is transactional:
 
     * lock execution row
+    * with `:signal_id`, stop here when the id was already accepted
     * append `:signal_received` event
     * if execution is `waiting` and the latest wait expects this signal,
       transition `waiting -> continuable`
@@ -2518,9 +2571,13 @@ defmodule Endurant.Executions do
     * `:prefix` - database schema prefix that contains Endurant tables/types.
       Defaults to `"public"`.
 
+    * `:signal_id` - id of this signal. A signal with the same name and id is
+      accepted once per execution, including its continue-as-new successors.
+
   ## Returns
 
-    * `:ok` when signal is recorded.
+    * `:ok` when signal is recorded, or was recorded before under the same
+      `:signal_id` (also when the execution has finished since).
     * `{:error, :not_found}` when execution id doesn't exist.
     * `{:error, :not_active}` when execution is in terminal/cancel path and
       should not accept new signals.
@@ -2533,22 +2590,47 @@ defmodule Endurant.Executions do
     signal_target = execution_id
     signal_name = normalize_signal(signal)
     wait_signal_key = signal_name
+    {signal_id, opts} = Keyword.pop(opts, :signal_id)
 
     case Endurant.DB.transaction(
            repo,
            fn ->
-             case resolve_signal_target(repo, prefix, signal_target, opts) do
+             execution = resolve_signal_target(repo, prefix, signal_target, opts)
+
+             # Checked before the status, so a sender that retries after the
+             # workflow has finished still learns that its signal was accepted.
+             repeated =
+               signal_id != nil and
+                 signal_id_known?(
+                   repo,
+                   prefix,
+                   execution,
+                   signal_target,
+                   signal_name,
+                   signal_id,
+                   opts
+                 )
+
+             case execution do
+               _execution when repeated ->
+                 :repeated
+
                nil ->
                  repo.rollback(signal_target_not_found_reason(repo, prefix, signal_target, opts))
 
                execution
                when execution.status in [:pending, :running, :waiting, :continuable, :abandoned] ->
-                 Events.append(
-                   execution.id,
-                   :signal_received,
-                   %{signal: signal_name, payload: payload || %{}},
-                   opts
-                 )
+                 event_payload = %{signal: signal_name, payload: payload || %{}}
+
+                 event_payload =
+                   if signal_id do
+                     insert_signal_id(repo, prefix, execution.id, signal_name, signal_id, opts)
+                     Map.put(event_payload, :signal_id, signal_id)
+                   else
+                     event_payload
+                   end
+
+                 Events.append(execution.id, :signal_received, event_payload, opts)
 
                  wakeup =
                    execution.status == :waiting and
@@ -2572,6 +2654,9 @@ defmodule Endurant.Executions do
            end,
            opts
          ) do
+      {:ok, :repeated} ->
+        :ok
+
       {:ok, %{execution: execution, wakeup: wakeup}} ->
         Telemetry.emit(
           [:execution, :signal_received],
@@ -2628,6 +2713,12 @@ defmodule Endurant.Executions do
         :ok
 
       {:ok, :already_cancelling} ->
+        # A previous canceller may have died before finalizing an unowned
+        # execution; nobody else would finish it.
+        if cancelling_without_live_owner?(execution_id, opts) do
+          _ = mark_cancelled(execution_id, opts)
+        end
+
         :ok
 
       {:ok, :already_cancelled} ->
@@ -2636,6 +2727,22 @@ defmodule Endurant.Executions do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  @spec cancelling_without_live_owner?(binary(), keyword()) :: boolean()
+  defp cancelling_without_live_owner?(execution_id, opts) do
+    repo = repo!(opts)
+    prefix = Keyword.get(opts, :prefix, @default_prefix)
+
+    sql = """
+    SELECT 1
+    FROM #{prefix}.endurant_executions
+    WHERE id = $1
+    AND status = 'cancelling'::#{prefix}.endurant_execution_status
+    AND (locked_until IS NULL OR locked_until <= timezone('UTC', now()))
+    """
+
+    query!(repo, sql, [to_db_id(execution_id)], opts).num_rows == 1
   end
 
   @doc """
@@ -3990,7 +4097,7 @@ defmodule Endurant.Executions do
 
     sql = """
     INSERT INTO #{prefix}.endurant_executions
-      (id, unique_id, queue, workflow_name, version, input, metadata, status, locked_by, locked_until, inserted_at, updated_at)
+      (id, unique_id, queue, workflow_name, version, input, metadata, status, locked_by, locked_until, inserted_at, updated_at, first_execution_id)
     VALUES
       (
         $1,
@@ -4004,9 +4111,10 @@ defmodule Endurant.Executions do
         $8,
         timezone('UTC', now()) + ($9::int * interval '1 millisecond'),
         timezone('UTC', now()),
-        timezone('UTC', now())
+        timezone('UTC', now()),
+        (SELECT COALESCE(first_execution_id, id) FROM #{prefix}.endurant_executions WHERE id = $10)
       )
-    RETURNING id
+    RETURNING id, input
     """
 
     case query!(
@@ -4021,17 +4129,20 @@ defmodule Endurant.Executions do
              input,
              Map.get(current, :metadata, %{}),
              worker_id,
-             lease_ms
+             lease_ms,
+             to_db_id(current.id)
            ],
            opts
          ).rows do
-      [[_id]] ->
+      # Use the stored input, so the successor's first run sees the same
+      # (JSON) shape as any later replay of it.
+      [[_id, stored_input]] ->
         {:ok,
          %{
            id: next_execution_id,
            queue: current.queue,
            workflow: current.workflow,
-           input: input,
+           input: stored_input,
            status: :running,
            version: version,
            metadata: Map.get(current, :metadata, %{})
@@ -4105,13 +4216,66 @@ defmodule Endurant.Executions do
     case maybe_to_db_id(execution_or_unique_id) do
       {:ok, execution_id} ->
         case lock_execution(repo, prefix, execution_id, opts) do
-          nil -> lock_open_execution_by_unique_id(repo, prefix, execution_or_unique_id, opts)
+          nil -> lock_open_execution_for_signal(repo, prefix, execution_or_unique_id, opts)
           execution -> execution
         end
 
       :error ->
-        lock_open_execution_by_unique_id(repo, prefix, execution_or_unique_id, opts)
+        lock_open_execution_for_signal(repo, prefix, execution_or_unique_id, opts)
     end
+  end
+
+  @spec signal_id_known?(
+          module(),
+          String.t(),
+          map() | nil,
+          binary(),
+          String.t(),
+          String.t(),
+          keyword()
+        ) :: boolean()
+  defp signal_id_known?(repo, prefix, execution, target, signal, signal_id, opts) do
+    {target_sql, target_param} =
+      if execution do
+        {"WHERE id = $1", to_db_id(execution.id)}
+      else
+        {"WHERE unique_id = $1 ORDER BY inserted_at DESC, id DESC LIMIT 1", target}
+      end
+
+    sql = """
+    SELECT 1
+    FROM #{prefix}.endurant_signal_ids
+    WHERE first_execution_id = (
+      SELECT COALESCE(first_execution_id, id)
+      FROM #{prefix}.endurant_executions
+      #{target_sql}
+    )
+    AND signal = $2
+    AND signal_id = $3
+    """
+
+    query!(repo, sql, [target_param, signal, signal_id], opts).num_rows > 0
+  end
+
+  @spec insert_signal_id(module(), String.t(), binary(), String.t(), String.t(), keyword()) :: :ok
+  defp insert_signal_id(repo, prefix, execution_id, signal, signal_id, opts) do
+    sql = """
+    INSERT INTO #{prefix}.endurant_signal_ids (first_execution_id, signal, signal_id, execution_id)
+    SELECT COALESCE(first_execution_id, id), $2, $3, id
+    FROM #{prefix}.endurant_executions
+    WHERE id = $1
+    """
+
+    query!(repo, sql, [to_db_id(execution_id), signal, signal_id], opts)
+    :ok
+  end
+
+  # While the execution continues as new, the first query waits for its row lock
+  # and then finds it closed. The successor is only visible to a new query.
+  @spec lock_open_execution_for_signal(module(), String.t(), binary(), keyword()) :: map() | nil
+  defp lock_open_execution_for_signal(repo, prefix, unique_id, opts) do
+    lock_open_execution_by_unique_id(repo, prefix, unique_id, opts) ||
+      lock_open_execution_by_unique_id(repo, prefix, unique_id, opts)
   end
 
   @spec signal_target_not_found_reason(module(), String.t(), binary(), keyword()) ::

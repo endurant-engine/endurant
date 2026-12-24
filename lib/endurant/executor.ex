@@ -28,7 +28,16 @@ defmodule Endurant.Executor do
           execution_outcome()
   def run(execution_or_id, opts \\ []) do
     _ = queue_manager!(opts)
-    worker_id = Keyword.get(opts, :worker_id, default_worker_id())
+
+    # A claimed execution carries the lease token written by the claim. It is
+    # unique per claim, so a stale executor cannot write under a newer lease.
+    worker_id =
+      case execution_or_id do
+        %{worker_id: claimed} when is_binary(claimed) -> claimed
+        _ -> Keyword.get(opts, :worker_id, default_worker_id())
+      end
+
+    opts = Keyword.put(opts, :worker_id, worker_id)
 
     with {:ok, execution} <- fetch_execution(execution_or_id, opts),
          {:ok, workflow_module} <- resolve_workflow_module(execution.workflow) do
@@ -128,6 +137,7 @@ defmodule Endurant.Executor do
   defp run_workflow(workflow_module, execution, history, worker_id, opts) do
     task_results = task_results_from_history(history)
     task_sources = task_sources_from_history(history)
+    {task_retry_at, task_final_errors} = task_failure_plans_from_history(history)
     {signal_queues, loaded_signal_seq} = signal_state_from_history(history)
     {child_states, loaded_child_seq} = child_state_from_history(history)
 
@@ -146,6 +156,8 @@ defmodule Endurant.Executor do
       task_results: task_results,
       task_sources: task_sources,
       task_failures: task_failures_from_history(history),
+      task_retry_at: task_retry_at,
+      task_final_errors: task_final_errors,
       waits: waits_from_history(history),
       signal_queues: signal_queues,
       loaded_signal_seq: loaded_signal_seq,
@@ -158,9 +170,11 @@ defmodule Endurant.Executor do
     }
 
     Workflow.put_runtime(runtime)
+    :ok = Workflow.Replay.init(history)
 
     try do
       result = workflow_module.run(execution.version, execution.input)
+      :ok = Workflow.Replay.check_complete!()
       {:ok, {:completed, result}}
     rescue
       error ->
@@ -202,17 +216,23 @@ defmodule Endurant.Executor do
            start_confirmed?
          ) do
       {:ok, heartbeat_pid} ->
-        try do
-          case execute_loop(execution, workflow_module, worker_id, lease_ms, heartbeat_ms, opts) do
-            {:continue_as_new, next_execution} ->
-              notify_continued(execution.id, next_execution.id, opts)
-              execute_execution(next_execution, workflow_module, worker_id, opts, true)
-
-            outcome ->
-              outcome
+        outcome =
+          try do
+            execute_loop(execution, workflow_module, worker_id, lease_ms, heartbeat_ms, opts)
+          after
+            stop_heartbeat_loop(heartbeat_pid)
+            # The predecessor's heartbeat may have sent a lease message for the
+            # now-closed execution; it must not reach the successor.
+            flush_heartbeat_messages()
           end
-        after
-          stop_heartbeat_loop(heartbeat_pid)
+
+        case outcome do
+          {:continue_as_new, next_execution} ->
+            notify_continued(execution.id, next_execution.id, opts)
+            execute_execution(next_execution, workflow_module, worker_id, opts, true)
+
+          outcome ->
+            outcome
         end
 
       {:error, :cancelled} ->
@@ -341,8 +361,8 @@ defmodule Endurant.Executor do
               cancel_execution(execution.id, opts)
               :cancelled
             else
-              _ = Executions.mark_completed_owned(execution.id, worker_id, result, opts)
-              :completed
+              Executions.mark_completed_owned(execution.id, worker_id, result, opts)
+              |> terminal_outcome(:completed, execution.id, opts)
             end
 
           {:waiting, wait_spec} ->
@@ -396,26 +416,18 @@ defmodule Endurant.Executor do
         {:error, reason, execution_id} ->
           case classify_execution_failure(execution_id, reason, opts) do
             :failed ->
-              _ =
-                Executions.mark_failed_owned(
-                  execution_id,
-                  worker_id,
-                  serialize_reason(reason),
-                  opts
-                )
-
-              :failed
+              execution_id
+              |> Executions.mark_failed_owned(worker_id, serialize_reason(reason), opts)
+              |> terminal_outcome(:failed, execution_id, opts)
 
             :workflow_error ->
-              _ =
-                Executions.mark_workflow_errored_owned(
-                  execution_id,
-                  worker_id,
-                  serialize_reason(reason),
-                  opts
-                )
-
-              :workflow_error
+              execution_id
+              |> Executions.mark_workflow_errored_owned(
+                worker_id,
+                serialize_reason(reason),
+                opts
+              )
+              |> terminal_outcome(:workflow_error, execution_id, opts)
           end
       end
     end
@@ -594,7 +606,17 @@ defmodule Endurant.Executor do
         :ok
     after
       @heartbeat_stop_timeout ->
-        Process.demonitor(ref, [:flush])
+        # Still blocked (e.g. in a DB call). Unlink first so killing it does
+        # not take the executor down, then make sure it can no longer send.
+        Process.unlink(pid)
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+        after
+          @heartbeat_stop_timeout -> Process.demonitor(ref, [:flush])
+        end
+
         :ok
     end
   end
@@ -631,6 +653,17 @@ defmodule Endurant.Executor do
     kind, reason ->
       send(parent, {:heartbeat_failed, {kind, reason}})
       :ok
+  end
+
+  @spec flush_heartbeat_messages() :: :ok
+  defp flush_heartbeat_messages do
+    receive do
+      :heartbeat_cancelled -> flush_heartbeat_messages()
+      :heartbeat_lock_lost -> flush_heartbeat_messages()
+      {:heartbeat_failed, _reason} -> flush_heartbeat_messages()
+    after
+      0 -> :ok
+    end
   end
 
   @spec heartbeat_message() :: :none | :cancelled | :lock_lost | {:failed, term()}
@@ -767,7 +800,10 @@ defmodule Endurant.Executor do
               state = %{
                 status: :started,
                 child_execution_id: payload_value(payload, "child_execution_id"),
-                child_unique_id: payload_value(payload, "child_unique_id")
+                child_unique_id: payload_value(payload, "child_unique_id"),
+                child_workflow_name: payload_value(payload, "child_workflow_name"),
+                child_version: payload_value(payload, "child_version"),
+                parent_close_policy: payload_value(payload, "parent_close_policy")
               }
 
               {Map.put(states, child_key, Map.merge(Map.get(states, child_key, %{}), state)),
@@ -851,9 +887,29 @@ defmodule Endurant.Executor do
     end)
   end
 
+  # When a failed task may run again, and the errors of tasks that may not.
+  @spec task_failure_plans_from_history([Events.event()]) ::
+          {%{optional(String.t()) => String.t()}, %{optional(String.t()) => map()}}
+  defp task_failure_plans_from_history(events) do
+    for %{type: :task_failed, payload: payload} <- events, reduce: {%{}, %{}} do
+      {retry_at, final_errors} ->
+        task = payload_value(payload, "task")
+
+        if payload_value(payload, "final") do
+          {retry_at, Map.put(final_errors, task, payload_value(payload, "error"))}
+        else
+          {Map.put(retry_at, task, payload_value(payload, "retry_at")), final_errors}
+        end
+    end
+  end
+
   @spec payload_value(map(), String.t()) :: term()
   defp payload_value(payload, key) do
-    Map.get(payload, key) || Map.get(payload, String.to_atom(key))
+    # `false` is a legitimate value (e.g. a child result), so do not use `||`.
+    case Map.fetch(payload, key) do
+      {:ok, value} -> value
+      :error -> Map.get(payload, String.to_existing_atom(key))
+    end
   end
 
   @spec enqueue_signal_payload(map(), term(), term()) :: map()
@@ -959,6 +1015,20 @@ defmodule Endurant.Executor do
   defp serialize_reason(other), do: %{reason: inspect(other)}
 
   @spec classify_execution_failure(binary(), term(), keyword()) :: :failed | :workflow_error
+  # These are fixed by deploying the right code, so the execution stays
+  # retryable instead of failing.
+  defp classify_execution_failure(
+         _execution_id,
+         {:exception, %module{}, _},
+         _opts
+       )
+       when module in [
+              Endurant.DuplicateStepError,
+              Endurant.NondeterminismError,
+              Endurant.TaskOptionError
+            ],
+       do: :workflow_error
+
   defp classify_execution_failure(execution_id, reason, opts) do
     if child_execution?(execution_id, opts) or terminal_failure_event?(execution_id, opts) or
          terminal_failure_module?(reason) do
@@ -1013,6 +1083,21 @@ defmodule Endurant.Executor do
   end
 
   defp stacktrace_in_terminal_failure_module?(_), do: false
+
+  # The final owned write can be rejected when a cancellation or a lease
+  # takeover won the race; report what actually happened.
+  @spec terminal_outcome(:ok | {:error, :not_running}, execution_outcome(), binary(), keyword()) ::
+          execution_outcome()
+  defp terminal_outcome(:ok, outcome, _execution_id, _opts), do: outcome
+
+  defp terminal_outcome({:error, :not_running}, _outcome, execution_id, opts) do
+    if Executions.cancellation_requested?(execution_id, opts) do
+      cancel_execution(execution_id, opts)
+      :cancelled
+    else
+      :lock_lost
+    end
+  end
 
   @spec cancel_execution(binary(), keyword()) :: :ok
   defp cancel_execution(execution_id, opts) do

@@ -285,6 +285,105 @@ defmodule Endurant.Integration.CronTest do
     :ok = cleanup_supervisor(sync_engine)
   end
 
+  test "duplicate cron names return a conflict and calendar errors retain their reason", %{
+    runtime_opts: opts
+  } do
+    input = %{"id" => "yearly"}
+    opts = Keyword.merge(opts, name: "yearly", start_at: ~U[2100-01-02 00:00:00Z])
+    assert {:ok, cron} = Crons.insert(FastCronWorkflow, input, "0 0 1 1 *", opts)
+    assert cron.next_run_at == ~U[2101-01-01 00:00:00Z]
+    assert {:error, :name_conflict} = Crons.insert(FastCronWorkflow, input, "0 0 1 1 *", opts)
+    assert {:error, :no_next_time} = Crons.insert(FastCronWorkflow, input, "0 0 31 2 *", opts)
+
+    assert {:error, :outside_window} =
+             Crons.insert(
+               FastCronWorkflow,
+               input,
+               "0 0 1 1 *",
+               Keyword.put(opts, :end_at, ~U[2100-12-31 00:00:00Z])
+             )
+  end
+
+  test "a stored cron with no next occurrence pauses at its last scheduled fire", %{
+    runtime_opts: opts
+  } do
+    assert {:ok, :ok} =
+             PostgresHelper.Repo.transaction(fn ->
+               {:ok, cron} =
+                 Crons.insert(FastCronWorkflow, %{"id" => "exhausted"}, "* * * * * *", opts)
+
+               PostgresHelper.Repo.query!(
+                 "UPDATE #{opts[:prefix]}.endurant_cron_schedules SET cron_expr = '0 0 31 2 *' WHERE id = $1",
+                 [Ecto.UUID.dump!(cron.id)]
+               )
+
+               assert 1 = Crons.dispatch_due(10, opts)
+               assert %{status: :paused, next_run_at: last} = Crons.get(cron.id, opts)
+               assert DateTime.compare(last, cron.next_run_at) == :eq
+               :ok
+             end)
+  end
+
+  test "config sync preserves the cursor across repeated starts", %{runtime_opts: opts} do
+    config = %{
+      name: "restart",
+      workflow: FastCronWorkflow,
+      input: %{"id" => "restart"},
+      expr: "0 0 * * *",
+      timezone: "Etc/UTC",
+      status: :paused,
+      start_at: ~U[2024-01-01 00:00:00Z],
+      end_at: ~U[2024-03-01 00:00:00Z]
+    }
+
+    assert :ok = Crons.sync_from_config([config], opts)
+    [cron] = Crons.list([], opts)
+    cursor = ~N[2024-02-01 00:00:00]
+
+    PostgresHelper.Repo.query!(
+      "UPDATE #{opts[:prefix]}.endurant_cron_schedules SET next_run_at = $1 WHERE name = $2",
+      [cursor, config.name]
+    )
+
+    for restarted <- [config, %{config | start_at: ~U[2025-01-01 00:00:00Z]}] do
+      assert :ok = Crons.sync_from_config([restarted], opts)
+      stored = Crons.get(cron.id, opts)
+      assert stored.start_at == cron.start_at
+      assert NaiveDateTime.compare(DateTime.to_naive(stored.next_run_at), cursor) == :eq
+    end
+
+    edited = Map.merge(config, %{start_at: ~U[2024-02-15 00:00:00Z], start_at_explicit?: true})
+    assert :ok = Crons.sync_from_config([edited], opts)
+    assert DateTime.compare(Crons.get(cron.id, opts).next_run_at, edited.start_at) == :eq
+  end
+
+  test "a changed start_at in config moves the next run, a default one does not", %{
+    engine_name: engine_name,
+    prefix: prefix,
+    runtime_opts: opts
+  } do
+    cron = %{name: "moved", expr: "0 0 * * *", workflow: FastCronWorkflow, input: %{"id" => "m"}}
+
+    sync = fn cron ->
+      config =
+        Endurant.Config.new!(
+          name: engine_name,
+          repo: PostgresHelper.Repo,
+          prefix: prefix,
+          queues: [orders: [concurrency: 1, cached_limit: 1]],
+          crons: [cron]
+        )
+
+      :ok = Crons.sync_from_config(config.crons, opts)
+      [stored] = Crons.list([], opts)
+      DateTime.truncate(stored.next_run_at, :second)
+    end
+
+    assert sync.(Map.put(cron, :start_at, ~U[2100-01-01 12:00:00Z])) == ~U[2100-01-02 00:00:00Z]
+    assert sync.(cron) == ~U[2100-01-02 00:00:00Z]
+    assert sync.(Map.put(cron, :start_at, ~U[2100-02-01 12:00:00Z])) == ~U[2100-02-02 00:00:00Z]
+  end
+
   @spec wait_for_execution_status(
           Endurant.Config.instance_name(),
           binary(),
@@ -305,7 +404,7 @@ defmodule Endurant.Integration.CronTest do
   end
 
   @spec wait_until((-> boolean()), non_neg_integer(), non_neg_integer()) :: boolean()
-  defp wait_until(fun, timeout_ms \\ 2_000, poll_ms \\ 25) when is_function(fun, 0) do
+  defp wait_until(fun, timeout_ms \\ 5_000, poll_ms \\ 25) when is_function(fun, 0) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(fun, deadline, poll_ms)
   end

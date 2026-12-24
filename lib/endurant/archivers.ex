@@ -97,35 +97,42 @@ defmodule Endurant.Archivers do
           DateTime.t() | NaiveDateTime.t() | String.t() | nil,
           String.t() | nil,
           keyword()
-        ) :: :ok | {:error, :transient_db}
-  def put_cursor(archiver, completed_at, execution_id, opts \\ []) when is_list(opts) do
-    case get(archiver, opts) do
-      {:error, :transient_db} ->
-        {:error, :transient_db}
+        ) :: :ok | {:error, :lock_lost | :transient_db}
+  def put_cursor(archiver, completed_at, execution_id, opts) do
+    prefix = Keyword.get(opts, :prefix, @default_prefix)
 
-      %{} = value ->
-        put(
-          archiver,
-          Map.put(value, "cursor", %{
-            "completed_at" => normalize_cursor_time(completed_at),
-            "execution_id" => execution_id
-          }),
-          opts
-        )
+    cursor = %{
+      "completed_at" => normalize_cursor_time(completed_at),
+      "execution_id" => execution_id
+    }
 
-      nil ->
-        put(
-          archiver,
-          %{
-            "enabled" => false,
-            "cursor" => %{
-              "completed_at" => normalize_cursor_time(completed_at),
-              "execution_id" => execution_id
-            }
-          },
-          opts
-        )
+    sql = """
+    UPDATE #{prefix}.endurant_settings
+    SET value = jsonb_set(value, '{cursor}', $2::jsonb), updated_at = timezone('UTC', now())
+    WHERE id = $1 AND value->>'enabled' = 'true'
+      AND EXISTS (
+        SELECT 1 FROM #{prefix}.endurant_settings lease
+        WHERE lease.id = $5 AND lease.value->>'owner' = $3
+          AND (lease.value->>'fence')::bigint = $4
+          AND (lease.value->>'lease_until_ms')::bigint > extract(epoch FROM clock_timestamp()) * 1000
+        FOR UPDATE
+      )
+    """
+
+    params = [
+      setting_id(archiver),
+      cursor,
+      Keyword.fetch!(opts, :owner),
+      Keyword.fetch!(opts, :fence),
+      Keyword.get(opts, :lease_id, setting_id(archiver))
+    ]
+
+    case query!(repo!(opts), sql, params).num_rows do
+      1 -> :ok
+      0 -> {:error, :lock_lost}
     end
+  rescue
+    DBConnection.ConnectionError -> {:error, :transient_db}
   end
 
   @spec do_list(boolean() | nil, keyword()) :: [archiver_setting()]
@@ -160,16 +167,7 @@ defmodule Endurant.Archivers do
     archiver = normalize_archiver!(archiver)
     config_value = setting_from_config(archiver, archiver_opts)
 
-    case get(archiver, opts) do
-      {:error, :transient_db} ->
-        {:error, :transient_db}
-
-      %{} = current ->
-        put(archiver, Map.merge(current, config_value), opts)
-
-      nil ->
-        put(archiver, config_value, opts)
-    end
+    Settings.merge(setting_id(archiver), config_value, opts)
   end
 
   @spec setting_from_config(String.t(), keyword()) :: map()

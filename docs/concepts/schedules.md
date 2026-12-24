@@ -4,7 +4,7 @@ One-time schedules are for "run this workflow at X".
 
 ## Create a Schedule
 
-Use `Endurant.schedule/3` or `Endurant.schedule/4`.
+Use `Endurant.schedule/3` or `Endurant.schedule/4`. Pass a `DateTime` in any timezone. Endurant stores the corresponding UTC instant.
 
 ```elixir
 scheduled_at = DateTime.add(DateTime.utc_now(), 300, :second)
@@ -32,6 +32,16 @@ To target a named instance:
 Options:
 
 - `:id` explicit schedule id (UUID string). If omitted, Endurant generates one.
+
+## Which Version Runs
+
+A schedule starts the workflow as it is deployed when the schedule is due, not
+as it was when the schedule was created. The input is the one you scheduled, so
+after changing what a workflow expects, keep accepting the old input as long as
+such schedules are pending.
+
+After dispatch, `unique_id`, `queue` and `version` of the row are those of the
+execution that was started.
 
 ## List Scheduled Rows
 

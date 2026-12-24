@@ -88,6 +88,8 @@ defmodule Endurant.Migrations.Postgres.V01 do
     create_if_not_exists table(:endurant_executions, primary_key: false, prefix: prefix) do
       add(:id, :binary_id, primary_key: true)
       add(:unique_id, :text, null: false)
+      # First execution of a continue-as-new chain; NULL for the first one itself.
+      add(:first_execution_id, :binary_id)
       add(:queue, :text, null: false)
       add(:workflow_name, :text, null: false)
       add(:version, :text, null: false, default: "1")
@@ -156,13 +158,21 @@ defmodule Endurant.Migrations.Postgres.V01 do
     )
 
     # Runtime claim/recovery indexes used by queue manager internals.
-    create_if_not_exists(
-      index(:endurant_executions, [:queue, :inserted_at, :id],
-        name: :endurant_executions_claim_pending_idx,
-        where: "status IN ('pending', 'abandoned')",
-        prefix: prefix
-      )
+    # The CASE must match the ORDER BY of the claim query. Otherwise every claim
+    # reads and sorts the whole backlog of the queue.
+    execute("""
+    CREATE INDEX IF NOT EXISTS endurant_executions_claim_pending_idx
+    ON #{quoted}.endurant_executions (
+      queue,
+      (CASE WHEN status = 'abandoned'::#{quoted}.endurant_execution_status THEN 0 ELSE 1 END),
+      inserted_at,
+      id
     )
+    WHERE status IN (
+      'pending'::#{quoted}.endurant_execution_status,
+      'abandoned'::#{quoted}.endurant_execution_status
+    )
+    """)
 
     create_if_not_exists(
       index(:endurant_executions, [:queue, :inserted_at, :id],
@@ -472,11 +482,35 @@ defmodule Endurant.Migrations.Postgres.V01 do
       unique_index(:endurant_events, [:execution_id, :sequence], prefix: prefix)
     )
 
+    # Ids of accepted signals. Keyed by the first execution of a chain, so a
+    # repeated signal is recognized after continue-as-new. Rows go away together
+    # with the execution that received the signal.
+    create_if_not_exists table(:endurant_signal_ids, primary_key: false, prefix: prefix) do
+      add(:first_execution_id, :binary_id, primary_key: true)
+      add(:signal, :text, primary_key: true)
+      add(:signal_id, :text, primary_key: true)
+
+      add(
+        :execution_id,
+        references(:endurant_executions,
+          type: :binary_id,
+          on_delete: :delete_all,
+          prefix: prefix
+        ),
+        null: false
+      )
+    end
+
+    create_if_not_exists(index(:endurant_signal_ids, [:execution_id], prefix: prefix))
+
     :ok
   end
 
   @spec down(map()) :: :ok
   def down(%{prefix: prefix, quoted_prefix: quoted}) do
+    drop_if_exists(index(:endurant_signal_ids, [:execution_id], prefix: prefix))
+    drop_if_exists(table(:endurant_signal_ids, prefix: prefix))
+
     drop_if_exists(index(:endurant_events, [:execution_id, :sequence], prefix: prefix))
     drop_if_exists(table(:endurant_events, prefix: prefix))
 

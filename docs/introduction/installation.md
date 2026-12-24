@@ -39,10 +39,13 @@ defmodule MyApp.Repo.Migrations.UpgradeEndurantToV2 do
   end
 
   def down do
-    Endurant.Migration.down(version: 1)
+    Endurant.Migration.down(version: 2)
   end
 end
 ```
+
+The rollback range includes the specified version. From V2, `down(version: 2)`
+undoes V2 alone. Using `down(version: 1)` would also undo V1 and drop the Endurant tables.
 
 ## 3. Add Endurant to `application.ex`
 
@@ -75,6 +78,13 @@ end
 
 `db_log` defaults to `false`. Set it to `true` or a Logger level like `:debug`
 or `:info` if you want Endurant-issued database queries logged.
+
+`concurrency` is the number of executions of a queue that run at the same time
+**on each node**, so you can size it for the machine. It is not a cluster-wide
+limit: three nodes with `concurrency: 10` run up to 30 executions together, and
+adding a node adds capacity. Waiting executions do not count. If something needs
+a limit across the whole cluster, such as an external API, give it its own queue
+and configure that queue on one node only.
 
 `cached_ttl_ms` controls how long a waiting executor may stay cached in
 memory before it is shut down and left in durable waiting state.

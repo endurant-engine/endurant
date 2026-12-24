@@ -254,10 +254,9 @@ defmodule Endurant.Integration.RetryPolicyTest do
                instance: Keyword.fetch!(runtime_opts, :instance)
              )
 
-    assert {:ok, %{status: :failed, result: error}} =
-             PostgresHelper.wait_for_execution!(execution.id, 8_000, runtime_opts)
-
-    assert Map.get(error, "message", "") =~ ":retry[:max_attempts] must be a positive integer"
+    # A wrong option is fixed in code, so the execution must stay retryable.
+    assert workflow_error_message!(execution.id, runtime_opts) =~
+             ":retry[:max_attempts] must be a positive integer"
   end
 
   test("invalid retry backoff fails with a clear error", %{runtime_opts: runtime_opts}) do
@@ -292,10 +291,21 @@ defmodule Endurant.Integration.RetryPolicyTest do
                instance: Keyword.fetch!(runtime_opts, :instance)
              )
 
-    assert {:ok, %{status: :failed, result: error}} =
-             PostgresHelper.wait_for_execution!(execution.id, 8_000, runtime_opts)
-
-    assert Map.get(error, "message", "") =~
+    # A wrong option is fixed in code, so the execution must stay retryable.
+    assert workflow_error_message!(execution.id, runtime_opts) =~
              ":retry[:backoff] must be :constant or :exponential"
+  end
+
+  defp workflow_error_message!(execution_id, runtime_opts, attempts \\ 200) do
+    {:ok, events} = PostgresHelper.history(execution_id, runtime_opts)
+
+    case Enum.find(events, &(&1.type == :execution_workflow_errored)) do
+      nil when attempts > 0 ->
+        Process.sleep(25)
+        workflow_error_message!(execution_id, runtime_opts, attempts - 1)
+
+      %{payload: payload} ->
+        inspect(payload)
+    end
   end
 end

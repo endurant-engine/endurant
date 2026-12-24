@@ -37,9 +37,24 @@ defmodule Endurant.TestSupport.IntegrationCase do
     on_exit(fn ->
       pid = Endurant.Supervisor.supervisor_pid(engine_name)
 
+      # Wait until the engine is really gone. All modules use the same schema
+      # name, so an engine that is still running could touch the next module's.
       if is_pid(pid) do
+        ref = Process.monitor(pid)
         Process.exit(pid, :shutdown)
-        Process.sleep(50)
+
+        receive do
+          {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+        after
+          5_000 ->
+            Process.exit(pid, :kill)
+
+            receive do
+              {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+            after
+              1_000 -> :ok
+            end
+        end
       end
 
       :ok = PostgresHelper.cleanup_prefix!(prefix)

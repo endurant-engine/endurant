@@ -406,7 +406,7 @@ defmodule Endurant.Integration.ChildWorkflowTest do
     assert :cancelled = wait_for_status(child_execution_id, :cancelled, 8_000, runtime_opts)
   end
 
-  test("reusing the same child key returns the same child handle and terminal event once", %{
+  test("awaiting a child handle twice returns the same result and terminal event once", %{
     runtime_opts: runtime_opts
   }) do
     workflow_module =
@@ -442,12 +442,9 @@ defmodule Endurant.Integration.ChildWorkflowTest do
                 %{"id" => input["id"]}
               )
 
-            second =
-              child_workflow_async(
-                "child",
-                Endurant.Integration.ChildWorkflowTest.DuplicateKeyChildWorkflow,
-                %{"id" => input["id"]}
-              )
+            # Starting the same child key twice in one run is an error; awaiting
+            # one handle twice is not.
+            second = first
 
             child = child_workflow_await(first)
             child_again = child_workflow_await(second)
@@ -705,7 +702,8 @@ defmodule Endurant.Integration.ChildWorkflowTest do
           use Endurant.Workflow, version: "1"
 
           workflow do
-            queue("orders")
+            # Not polled by the engine, so only this test can claim it.
+            queue("manual")
             unique_id(fn %{"id" => id} -> "child-workflow:race-parent:#{id}" end)
           end
 
@@ -723,9 +721,9 @@ defmodule Endurant.Integration.ChildWorkflowTest do
                runtime_opts
              )
 
-    assert [%{id: execution_id}] =
+    assert [%{id: execution_id, worker_id: claimed_worker_id}] =
              Endurant.Executions.claim_pending(
-               :orders,
+               :manual,
                1,
                "test-worker:child-race",
                5_000,
@@ -753,7 +751,7 @@ defmodule Endurant.Integration.ChildWorkflowTest do
     assert :already_resolved =
              Endurant.Executions.mark_waiting_with_child_event_owned(
                execution.id,
-               "test-worker:child-race",
+               claimed_worker_id,
                "child",
                "child-workflow:race-child:p10",
                child_execution_id,

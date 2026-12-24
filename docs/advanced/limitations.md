@@ -72,8 +72,9 @@ end)
 
 ## Do Not Reuse Task Names For Different Work
 
-Task results are keyed by task name and reused during replay, they need to be unique inside
-a Workflow.
+Task results are keyed by task name and reused during replay, so a name can be
+used only once per run. Calling a task, sleep or child workflow name a second
+time raises `Endurant.DuplicateStepError`.
 
 Good task names are stable and deterministic:
 
@@ -86,6 +87,8 @@ task(item, "process_item:#{item.id}", &process_item/1)
 
 Workflow code outside durable primitives must replay the same way for the same
 history. If you need non-deterministic or external work, put it in a `task`.
+Replay raises `Endurant.NondeterminismError` when it notices a step that differs
+from history; see [Replay](../concepts/replay.md).
 
 ## Do Not Depend On Async Stream Ordering
 

@@ -26,7 +26,7 @@ defmodule Endurant.Integration.NestedTaskTest do
 
           defp build_result(input, user) do
             task(%{id: input["id"], user: user}, "build_result", fn state ->
-              %{id: state.id, user_id: state.user.id, premium: state.user.premium}
+              %{id: state.id, user_id: state.user["id"], premium: state.user["premium"]}
             end)
           end
         end
@@ -77,7 +77,7 @@ defmodule Endurant.Integration.NestedTaskTest do
                   Endurant.TestSupport.WorkflowHelpers.Accounts.fetch_user(inner["user_id"])
                 end)
 
-              %{id: i["id"], user_id: user.id, premium: user.premium}
+              %{id: i["id"], user_id: user["id"], premium: user["premium"]}
             end)
           end
         end

@@ -88,6 +88,7 @@ defmodule Endurant.Migrations.PostgresIntegrationTest do
 
     assert table_exists?("endurant_executions")
     assert table_exists?("endurant_events")
+    assert table_exists?("endurant_signal_ids")
     assert table_exists?("endurant_settings")
     assert table_exists?("endurant_scheduled_executions")
     assert table_exists?("endurant_cron_schedules")
@@ -97,6 +98,7 @@ defmodule Endurant.Migrations.PostgresIntegrationTest do
 
     refute table_exists?("endurant_executions")
     refute table_exists?("endurant_events")
+    refute table_exists?("endurant_signal_ids")
     refute table_exists?("endurant_settings")
     refute table_exists?("endurant_scheduled_executions")
     refute table_exists?("endurant_cron_schedules")

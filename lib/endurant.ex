@@ -31,8 +31,9 @@ defmodule Endurant do
   Queue runtime options.
 
   Supported keys:
-  - `:concurrency` maximum number of concurrently running executions for that queue.
-  - `:cached_limit` maximum number of cached executions tracked in-memory.
+  - `:concurrency` maximum number of concurrently running executions for that queue **on each node**.
+    It is not a cluster-wide limit: three nodes with `concurrency: 10` run up to 30 executions.
+  - `:cached_limit` maximum number of cached executions tracked in-memory, also per node.
   - `:cached_ttl_ms` maximum time a cached waiting executor stays in memory before it is released back to persisted waiting state.
   - `:poll_interval` queue polling interval in milliseconds.
   - `:lease_ms` execution lock lease in milliseconds.
@@ -454,7 +455,18 @@ defmodule Endurant do
   end
 
   @doc """
-  Records a signal targeting an instance.
+  Sends a signal to an execution, addressed by execution id or `unique_id`.
+
+  ## Options
+
+    * `:instance` - the instance to target
+    * `:signal_id` - an id for this signal, such as the event id of a webhook.
+      Sending the same signal name and id again returns `:ok` without
+      delivering it a second time.
+
+  ## Example
+
+      Endurant.signal(execution_id, "payment_received", payload, signal_id: event_id)
   """
   @spec signal(binary(), String.t()) :: signal_result()
   def signal(execution_id, signal) when is_binary(execution_id) and is_binary(signal) do
@@ -484,7 +496,7 @@ defmodule Endurant do
       execution_id,
       signal,
       %{},
-      runtime_opts_from_public_opts!(opts)
+      signal_runtime_opts!(opts)
     )
   end
 
@@ -495,7 +507,7 @@ defmodule Endurant do
       execution_id,
       signal,
       payload,
-      runtime_opts_from_public_opts!(opts)
+      signal_runtime_opts!(opts)
     )
   end
 
@@ -604,6 +616,24 @@ defmodule Endurant do
     |> split_instance_from_keyword()
     |> elem(0)
     |> instance_runtime_opts!()
+  end
+
+  @spec signal_runtime_opts!(keyword()) :: keyword()
+  defp signal_runtime_opts!(opts) do
+    # A misspelled option would silently turn deduplication off.
+    opts = Keyword.validate!(opts, [:instance, :signal_id])
+
+    case Keyword.fetch(opts, :signal_id) do
+      :error ->
+        runtime_opts_from_public_opts!(opts)
+
+      {:ok, id} when is_binary(id) and byte_size(id) in 1..255 ->
+        opts |> runtime_opts_from_public_opts!() |> Keyword.put(:signal_id, id)
+
+      {:ok, id} ->
+        raise ArgumentError,
+              ":signal_id must be a string of 1 to 255 bytes, got: #{inspect(id)}"
+    end
   end
 
   @spec runtime_opts_and_local_opts!(keyword()) :: {keyword(), keyword()}

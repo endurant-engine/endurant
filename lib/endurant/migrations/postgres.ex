@@ -130,11 +130,14 @@ defmodule Endurant.Migrations.Postgres do
 
   @spec validate_prefix!(term()) :: String.t()
   defp validate_prefix!(prefix) when is_binary(prefix) do
-    if prefix =~ ~r/^[A-Za-z_][A-Za-z0-9_]*$/ do
+    # Runtime queries interpolate the prefix unquoted, so Postgres folds it to
+    # lowercase there. Only lowercase identifiers mean the same schema quoted
+    # (here) and unquoted (at runtime).
+    if prefix =~ ~r/^[a-z_][a-z0-9_]*$/ do
       prefix
     else
       raise ArgumentError,
-            "invalid migration prefix #{inspect(prefix)}; expected SQL identifier matching ^[A-Za-z_][A-Za-z0-9_]*$"
+            "invalid migration prefix #{inspect(prefix)}; expected lowercase SQL identifier matching ^[a-z_][a-z0-9_]*$"
     end
   end
 

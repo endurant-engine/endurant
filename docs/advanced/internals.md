@@ -38,8 +38,10 @@ event history.
 
 Practical rules:
 
-- keep task names stable
+- keep task names stable, and use each name once per run
 - avoid non-deterministic branching outside task results/signals
+- replay checks the order, names and inputs of steps and raises
+  `Endurant.NondeterminismError` on a mismatch (see [Replay](../concepts/replay.md))
 - treat stream ordering as non-deterministic
 - treat task-level idempotency as a safety net, not the primary guarantee
 

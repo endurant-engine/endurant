@@ -5,6 +5,7 @@ defmodule Endurant.Workflow.Children do
   alias Endurant.Executions
   alias Endurant.Telemetry
   alias Endurant.Workflow
+  alias Endurant.Workflow.Replay
 
   defmodule Handle do
     @moduledoc false
@@ -71,6 +72,12 @@ defmodule Endurant.Workflow.Children do
   def child_workflow_async(name, workflow_module, input, opts \\ [])
       when is_binary(name) and is_atom(workflow_module) and is_map(input) and is_list(opts) do
     child_key = normalize_child_key!(name)
+
+    step_fields =
+      Replay.next_step!("child", child_key,
+        input: %{"workflow" => inspect(workflow_module), "input" => input}
+      )
+
     runtime = ensure_child_runtime(Workflow.runtime!())
 
     case child_state(runtime, child_key) do
@@ -87,7 +94,14 @@ defmodule Endurant.Workflow.Children do
             child_handle(child_key, state)
 
           :missing ->
-            start_child_execution(refreshed_runtime, child_key, workflow_module, input, opts)
+            start_child_execution(
+              refreshed_runtime,
+              child_key,
+              workflow_module,
+              input,
+              opts,
+              step_fields
+            )
         end
     end
   end
@@ -210,7 +224,9 @@ defmodule Endurant.Workflow.Children do
             resolve_or_wait!(next_runtime, handle, state)
 
           :missing ->
-            do_wait_for_child_resume(refreshed_runtime, handle, wait_started_at)
+            # Woken without a child event: enter the wait again, so the
+            # execution does not hold its queue slot while idle.
+            wait_for_child_resume(refreshed_runtime, handle)
         end
 
       {:error, :cancelled} ->
@@ -337,8 +353,9 @@ defmodule Endurant.Workflow.Children do
 
   defp parse_child_event(_event), do: nil
 
-  @spec start_child_execution(map(), String.t(), module(), map(), keyword()) :: Handle.t()
-  defp start_child_execution(runtime, child_key, workflow_module, input, opts) do
+  @spec start_child_execution(map(), String.t(), module(), map(), keyword(), map()) ::
+          Handle.t()
+  defp start_child_execution(runtime, child_key, workflow_module, input, opts, step_fields) do
     repo = repo!(runtime.opts)
     prefix = Keyword.get(runtime.opts, :prefix, "public")
     workflow = workflow_module.__workflow__()
@@ -392,15 +409,18 @@ defmodule Endurant.Workflow.Children do
                      Events.append(
                        runtime.execution_id,
                        :child_execution_started,
-                       %{
-                         child_key: child_key,
-                         child_workflow_name: child_workflow_name,
-                         child_unique_id: child_unique_id,
-                         child_execution_id: child_execution.id,
-                         child_first_execution_id: child_execution_id,
-                         child_version: child_version,
-                         parent_close_policy: close_policy
-                       },
+                       Map.merge(
+                         %{
+                           child_key: child_key,
+                           child_workflow_name: child_workflow_name,
+                           child_unique_id: child_unique_id,
+                           child_execution_id: child_execution.id,
+                           child_first_execution_id: child_execution_id,
+                           child_version: child_version,
+                           parent_close_policy: close_policy
+                         },
+                         step_fields
+                       ),
                        runtime.opts
                      )
 
@@ -424,6 +444,7 @@ defmodule Endurant.Workflow.Children do
            runtime.opts
          ) do
       {:ok, handle} ->
+        Replay.written(step_fields)
         emit_child(runtime, handle, :started, %{count: 1})
         handle
 
@@ -524,7 +545,11 @@ defmodule Endurant.Workflow.Children do
 
   @spec payload_value(map(), String.t()) :: term()
   defp payload_value(payload, key) do
-    Map.get(payload, key) || Map.get(payload, String.to_atom(key))
+    # `false` is a legitimate value (e.g. a child result), so do not use `||`.
+    case Map.fetch(payload, key) do
+      {:ok, value} -> value
+      :error -> Map.get(payload, String.to_existing_atom(key))
+    end
   end
 
   @spec notify_waiting(map()) :: :cache | :release

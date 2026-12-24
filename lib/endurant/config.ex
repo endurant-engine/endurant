@@ -241,8 +241,10 @@ defmodule Endurant.Config do
           raise ArgumentError, "cron :timezone must be a non-empty string, got: #{inspect(other)}"
       end
 
+    configured_start_at = Map.get(entry, :start_at) || Map.get(entry, "start_at")
+
     start_at =
-      case Map.get(entry, :start_at) || Map.get(entry, "start_at") || DateTime.utc_now() do
+      case configured_start_at || DateTime.utc_now() do
         %DateTime{} = dt -> dt
         other -> raise ArgumentError, "cron :start_at must be DateTime, got: #{inspect(other)}"
       end
@@ -269,6 +271,9 @@ defmodule Endurant.Config do
       input: input,
       timezone: timezone,
       start_at: start_at,
+      # A default start time differs on every boot, so only a configured one
+      # may change the stored schedule.
+      start_at_explicit?: configured_start_at != nil,
       end_at: end_at,
       status: status
     }
@@ -522,7 +527,12 @@ defmodule Endurant.Config do
   defp prefix!(opts) do
     case Keyword.fetch(opts, :prefix) do
       {:ok, prefix} when is_binary(prefix) ->
-        prefix
+        if prefix =~ ~r/^[a-z_][a-z0-9_]*$/ do
+          prefix
+        else
+          raise ArgumentError,
+                ":prefix must be a lowercase SQL identifier matching ^[a-z_][a-z0-9_]*$, got: #{inspect(prefix)}"
+        end
 
       {:ok, other} ->
         raise ArgumentError, ":prefix must be a binary, got: #{inspect(other)}"
