@@ -158,13 +158,21 @@ defmodule Endurant.Migrations.Postgres.V01 do
     )
 
     # Runtime claim/recovery indexes used by queue manager internals.
-    create_if_not_exists(
-      index(:endurant_executions, [:queue, :inserted_at, :id],
-        name: :endurant_executions_claim_pending_idx,
-        where: "status IN ('pending', 'abandoned')",
-        prefix: prefix
-      )
+    # The CASE must match the ORDER BY of the claim query. Otherwise every claim
+    # reads and sorts the whole backlog of the queue.
+    execute("""
+    CREATE INDEX IF NOT EXISTS endurant_executions_claim_pending_idx
+    ON #{quoted}.endurant_executions (
+      queue,
+      (CASE WHEN status = 'abandoned'::#{quoted}.endurant_execution_status THEN 0 ELSE 1 END),
+      inserted_at,
+      id
     )
+    WHERE status IN (
+      'pending'::#{quoted}.endurant_execution_status,
+      'abandoned'::#{quoted}.endurant_execution_status
+    )
+    """)
 
     create_if_not_exists(
       index(:endurant_executions, [:queue, :inserted_at, :id],
